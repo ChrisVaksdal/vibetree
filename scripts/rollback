@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Makes the previous VibeTree release current again and restarts every
+# running daemon. Running it twice goes back and forth. See scripts/deploy.
+
+set -euo pipefail
+
+install_root=${VIBETREE_INSTALL_ROOT:-$HOME/.local/lib/vibetree}
+
+fail() {
+    echo "rollback: $*" >&2
+    exit 1
+}
+
+previous=$(cat "$install_root/previous" 2>/dev/null || true)
+[ -n "$previous" ] || fail "no previous release recorded in $install_root/previous"
+[ -x "$install_root/$previous/vibetree" ] || fail "$install_root/$previous is gone"
+current=$(readlink "$install_root/current")
+
+ln -sfn "$previous" "$install_root/.current.new"
+mv -Tf "$install_root/.current.new" "$install_root/current"
+echo "$current" > "$install_root/previous"
+echo "rollback: ${previous#releases/} is current (was ${current#releases/})"
+
+"$install_root/current/vibetree" daemon restart --all
+echo "rollback: done. Quit and reopen the TUI to run the same version."

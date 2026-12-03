@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Deploys VibeTree from this checkout's main branch.
+#
+#   scripts/deploy [--skip-tests]
+#
+# Builds and tests the commit at HEAD, installs it as a release, makes it
+# current and restarts every running daemon. Vibe sessions keep running:
+# the tmux server is never restarted. See CLAUDE.md, "Deploying".
+#
+# Layout (VIBETREE_INSTALL_ROOT, default ~/.local/lib/vibetree):
+#   releases/<commit>/vibetree, vibetreed, RELEASE
+#   current  -> releases/<commit>
+#   previous    the release before current, for scripts/rollback
+# and ~/.local/bin/vibetree, vibetreed -> <root>/current/...
+
+set -euo pipefail
+
+repository=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+install_root=${VIBETREE_INSTALL_ROOT:-$HOME/.local/lib/vibetree}
+bin_directory=${VIBETREE_BIN_DIRECTORY:-$HOME/.local/bin}
+releases_kept=5
+run_tests=true
+
+fail() {
+    echo "deploy: $*" >&2
+    exit 1
+}
+
+for argument in "$@"; do
+    case "$argument" in
+        --skip-tests) run_tests=false ;;
+        *) fail "unknown argument $argument (usage: scripts/deploy [--skip-tests])" ;;
+    esac
+done
+
+cd "$repository"
+branch=$(git symbolic-ref --quiet --short HEAD || true)
+[ "$branch" = main ] || fail "deploy from main, not ${branch:-a detached HEAD}"
+[ -z "$(git status --porcelain)" ] || fail "the checkout has uncommitted changes"
+
+commit=$(git rev-parse --short=12 HEAD)
+echo "deploy: building $commit: $(git log -1 --format=%s)"
+cargo build --release --locked
+if $run_tests; then
+    cargo test --locked
+fi
+
+release="$install_root/releases/$commit"
+mkdir -p "$release"
+for name in vibetree vibetreed; do
+    # Copy beside, then rename: a running binary is never written into.
+    install -m 755 "${CARGO_TARGET_DIR:-target}/release/$name" "$release/.$name.new"
+    mv -f "$release/.$name.new" "$release/$name"
+done
+git log -1 --format='%H%n%ci%n%s' > "$release/RELEASE"
+
+previous=$(readlink "$install_root/current" 2>/dev/null || true)
+ln -sfn "releases/$commit" "$install_root/.current.new"
+mv -Tf "$install_root/.current.new" "$install_root/current"
+if [ -n "$previous" ] && [ "$previous" != "releases/$commit" ]; then
+    echo "$previous" > "$install_root/previous"
+fi
+
+mkdir -p "$bin_directory"
+for name in vibetree vibetreed; do
+    ln -sfn "$install_root/current/$name" "$bin_directory/.$name.new"
+    mv -Tf "$bin_directory/.$name.new" "$bin_directory/$name"
+done
+echo "deploy: $commit is current (was ${previous#releases/})"
+
+"$install_root/current/vibetree" daemon restart --all
+
+# Old releases go, except current and previous.
+keep_previous=$(cat "$install_root/previous" 2>/dev/null || true)
+ls -1t "$install_root/releases" | tail -n +$((releases_kept + 1)) | while read -r old; do
+    [ "releases/$old" = "releases/$commit" ] && continue
+    [ "releases/$old" = "$keep_previous" ] && continue
+    rm -rf "${install_root:?}/releases/$old"
+done
+
+cat <<'EOF'
+deploy: done. Still on the old version until restarted:
+  - the TUI: quit it (q) and open VibeTree again
+  - MCP servers of running orchestrators: restart the vibe when a change needs it
+Roll back with scripts/rollback.
+EOF
