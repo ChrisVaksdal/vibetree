@@ -15,7 +15,9 @@ use vibetree_core::locations::Locations;
 use vibetree_core::protocol::{
     AdoptRequest, DaemonInfo, HookEvent, Origin, PROTOCOL_VERSION, SpawnRequest, VibeNode, Worktree,
 };
-use vibetree_core::{Name, Runner, VibeId, VibePath, VibeStatus, name};
+use vibetree_core::{
+    Name, Runner, VibeId, VibePath, VibeStatus, WorktreeTag, name, ui_session_name,
+};
 
 use crate::git;
 use crate::state::{STATE_FILE_NAME, SpawnedSpec, State, VibeRecord, now};
@@ -23,6 +25,9 @@ use crate::tmux::{CompanionPlacement, NewSession, Pane, ROLE_MAIN, ROLE_SHELL, T
 
 /// Name of the automatic companion shell child.
 pub const COMPANION_NAME: &str = "shell";
+
+/// How long a computed worktree tag is reused.
+const TAG_LIFETIME: Duration = Duration::from_secs(15);
 
 /// A running `claude` without screen output for this long counts as idle.
 const QUIET_AFTER: Duration = Duration::from_secs(15);
@@ -50,6 +55,8 @@ pub struct Daemon {
     /// Last status seen per vibe and since when, for statuses that come from
     /// tmux rather than hooks.
     observed: Mutex<HashMap<VibePath, (VibeStatus, u64)>>,
+    worktree_tags: Mutex<HashMap<VibePath, (WorktreeTag, Instant)>>,
+    published_badge: Option<String>,
 }
 
 /// The effective definition of a vibe, declared or spawned.
@@ -150,6 +157,8 @@ impl Daemon {
             state,
             last_started: HashMap::new(),
             observed: Mutex::new(HashMap::new()),
+            worktree_tags: Mutex::new(HashMap::new()),
+            published_badge: None,
         })
     }
 
@@ -368,6 +377,8 @@ impl Daemon {
                 .as_ref()
                 .map(|_| self.status_since(&spec.path, live)),
             tmux_session: live.session().map(str::to_owned),
+            pane: live.main.map(|pane| pane.pane_id.clone()),
+            worktree_tag: None,
             always: spec.start == StartPolicy::Always,
         }
     }
@@ -393,6 +404,8 @@ impl Daemon {
             status: Some(status),
             status_since: None,
             tmux_session: live.session().map(str::to_owned),
+            pane: live.shell.map(|pane| pane.pane_id.clone()),
+            worktree_tag: None,
             always: false,
         }
     }
@@ -405,7 +418,9 @@ impl Daemon {
                 continue;
             };
             let live = self.live(&panes, &path);
-            nodes.push(self.node(&spec, &live));
+            let mut node = self.node(&spec, &live);
+            node.worktree_tag = self.worktree_tag(&spec, &live).await;
+            nodes.push(node);
             if Self::has_companion(&spec) {
                 nodes.push(self.companion_node(&spec, &live));
             }
@@ -468,6 +483,142 @@ impl Daemon {
                 since
             }
         }
+    }
+
+    /// The cleanup tag of a vibe's worktree (DESIGN.md 3.8). Git is asked
+    /// at most every [`TAG_LIFETIME`] per vibe, since the TUI polls often.
+    async fn worktree_tag(&self, spec: &Spec, live: &Live<'_>) -> Option<WorktreeTag> {
+        let worktree = spec.worktree.as_ref()?;
+        if live.is_alive() {
+            return Some(WorktreeTag::Active);
+        }
+        if let Some((tag, computed)) = self.lock_tags().get(&spec.path)
+            && computed.elapsed() < TAG_LIFETIME
+        {
+            return Some(*tag);
+        }
+        let tag = self.compute_tag(spec, worktree).await;
+        self.lock_tags()
+            .insert(spec.path.clone(), (tag, Instant::now()));
+        Some(tag)
+    }
+
+    fn lock_tags(&self) -> std::sync::MutexGuard<'_, HashMap<VibePath, (WorktreeTag, Instant)>> {
+        self.worktree_tags
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn compute_tag(&self, spec: &Spec, worktree: &Worktree) -> WorktreeTag {
+        let Some(repository) = spec
+            .repository
+            .as_ref()
+            .and_then(|name| self.config.repository(name.as_str()))
+        else {
+            return WorktreeTag::Stopped;
+        };
+        let repository_directory = repository.directory(&self.root());
+        let Ok(default_branch) =
+            git::default_branch(&repository_directory, repository.default_branch.as_deref()).await
+        else {
+            return WorktreeTag::Stopped;
+        };
+        if git::unsaved_work(&worktree.path, &default_branch)
+            .await
+            .is_ok_and(|reasons| !reasons.is_empty())
+        {
+            return WorktreeTag::Dirty;
+        }
+        let Ok(tip) = git::head_commit(&worktree.path).await else {
+            return WorktreeTag::Stopped;
+        };
+        let base = self
+            .state
+            .vibes
+            .get(&spec.path)
+            .and_then(|record| record.base_commit.clone());
+        let has_work = match base {
+            Some(base) => tip != base,
+            None => git::head_commit(&repository_directory)
+                .await
+                .is_ok_and(|default_tip| default_tip != tip),
+        };
+        if has_work && git::is_ancestor(&repository_directory, &tip, &default_branch).await {
+            WorktreeTag::Merged
+        } else {
+            WorktreeTag::Stopped
+        }
+    }
+
+    /// The status-line badge: how many vibes need input, and the first one.
+    fn badge(nodes: &[VibeNode]) -> String {
+        let waiting: Vec<&VibeNode> = nodes
+            .iter()
+            .filter(|node| node.status == Some(VibeStatus::NeedsInput))
+            .collect();
+        match waiting.first() {
+            None => String::new(),
+            Some(first) => format!(
+                "#[fg=yellow,bold]{} need input: {}#[default] ",
+                waiting.len(),
+                display_path(&first.path)
+            ),
+        }
+    }
+
+    /// Publishes the badge as a global tmux option that vibe sessions show
+    /// in their status line.
+    async fn publish_badge(&mut self) -> Result<()> {
+        let nodes = self.list().await?;
+        let badge = Self::badge(&nodes);
+        if self.published_badge.as_ref() != Some(&badge) {
+            self.tmux
+                .set_global_option(&self.badge_option(), &badge)
+                .await?;
+            self.published_badge = Some(badge);
+        }
+        Ok(())
+    }
+
+    fn badge_option(&self) -> String {
+        format!("@vibetree_badge_{}", self.config.vibetree.name)
+    }
+
+    pub fn ui_session(&self) -> String {
+        ui_session_name(self.config.vibetree.name.as_str())
+    }
+
+    /// Options, status line and key bindings for a new vibe session.
+    async fn configure_session(&self, pane_id: &str) -> Result<()> {
+        let config = self.config_path.to_string_lossy();
+        self.tmux
+            .set_session_option(pane_id, "@vibetree_config", &config)
+            .await?;
+        self.tmux
+            .set_session_option(pane_id, "@vibetree_ui", &self.ui_session())
+            .await?;
+        let status_right = self
+            .tmux
+            .global_option("status-right")
+            .await
+            .unwrap_or_default();
+        self.tmux
+            .set_session_option(
+                pane_id,
+                "status-right",
+                &format!("#{{E:{}}}{status_right}", self.badge_option()),
+            )
+            .await?;
+        self.tmux
+            .set_session_option(pane_id, "status-interval", "2")
+            .await?;
+        bind_keys(&self.tmux).await
+    }
+
+    /// Supervision plus the needs-input badge.
+    pub async fn tick(&mut self) -> Result<()> {
+        self.supervise().await?;
+        self.publish_badge().await
     }
 
     // -- hook events -----------------------------------------------------------
@@ -578,6 +729,10 @@ impl Daemon {
             })
             .await?;
 
+        if let Err(error) = self.configure_session(&main_pane).await {
+            log(format!("{id}: cannot configure tmux session: {error:#}"));
+        }
+
         if Self::has_companion(&spec) {
             let placement = match spec.companion_shell {
                 ShellLocation::Split => CompanionPlacement::Split,
@@ -596,6 +751,7 @@ impl Daemon {
         record.held = false;
         record.hook_status = None;
         record.hook_status_since = None;
+        self.lock_tags().remove(path);
         self.save()?;
         self.last_started.insert(path.clone(), Instant::now());
         log(format!("started {id} in tmux session {session}"));
@@ -736,7 +892,10 @@ impl Daemon {
                 None,
             )
             .await?;
-        self.state.record(&spec.path).worktree = Some(worktree.clone());
+        let base_commit = git::head_commit(&worktree.path).await.ok();
+        let record = self.state.record(&spec.path);
+        record.worktree = Some(worktree.clone());
+        record.base_commit = base_commit;
         self.save()?;
         spec.worktree = Some(worktree);
         Ok(spec)
@@ -883,6 +1042,10 @@ impl Daemon {
                     companion_shell,
                     created: now(),
                 }),
+                base_commit: match &worktree {
+                    Some(worktree) => git::head_commit(&worktree.path).await.ok(),
+                    None => None,
+                },
                 worktree,
                 claude_session: None,
                 held: false,
@@ -1139,6 +1302,31 @@ fn vibetree_executable() -> PathBuf {
         })
         .filter(|candidate| candidate.is_file())
         .unwrap_or_else(|| PathBuf::from("vibetree"))
+}
+
+/// Server-wide key bindings. They read the session options set by
+/// `configure_session`, so they do nothing outside vibe sessions and work
+/// for several vibetrees on one tmux server.
+/// - `prefix t`: back to the vibetree's UI, starting it when needed
+/// - `prefix T`: the tree as a popup over the current vibe
+async fn bind_keys(tmux: &Tmux) -> Result<()> {
+    let executable = shell_quote(&vibetree_executable().to_string_lossy());
+    let tmux_command = format!("tmux -L {}", shell_quote(tmux.socket()));
+    // run-shell expands formats before handing the line to sh. The checks
+    // keep the keys inert in sessions that are not vibe sessions.
+    let to_ui = format!(
+        "[ -n '#{{@vibetree_ui}}' ] || exit 0; \
+         {tmux_command} has-session -t '=#{{@vibetree_ui}}' 2>/dev/null || \
+         {tmux_command} new-session -d -s '#{{@vibetree_ui}}' {executable} -f '#{{@vibetree_config}}' ui; \
+         {tmux_command} switch-client -c '#{{client_name}}' -t '=#{{@vibetree_ui}}'"
+    );
+    let popup = format!(
+        "[ -n '#{{@vibetree_config}}' ] || exit 0; \
+         {tmux_command} display-popup -c '#{{client_name}}' -w 90% -h 85% -E \
+         \"{executable} -f '#{{@vibetree_config}}' ui --popup\""
+    );
+    tmux.bind("t", &["run-shell", "-b", &to_ui]).await?;
+    tmux.bind("T", &["run-shell", "-b", &popup]).await
 }
 
 /// Single-quotes a string for `sh -c`.

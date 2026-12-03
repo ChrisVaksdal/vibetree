@@ -245,6 +245,31 @@ impl Tmux {
         self.run(["capture-pane", "-p", "-t", pane_id]).await
     }
 
+    /// Sets a session option through any pane of the session.
+    pub async fn set_session_option(&self, pane_id: &str, name: &str, value: &str) -> Result<()> {
+        self.run(["set-option", "-t", pane_id, name, value])
+            .await
+            .map(drop)
+    }
+
+    pub async fn global_option(&self, name: &str) -> Result<String> {
+        self.run(["show-options", "-gqv", name]).await
+    }
+
+    pub async fn set_global_option(&self, name: &str, value: &str) -> Result<()> {
+        match self.run(["set-option", "-g", name, value]).await {
+            Err(error) if is_no_server(&error) => Ok(()),
+            result => result.map(drop),
+        }
+    }
+
+    /// Binds `prefix + key` to a command, on this server only.
+    pub async fn bind(&self, key: &str, command: &[&str]) -> Result<()> {
+        let mut arguments = vec!["bind-key", key];
+        arguments.extend_from_slice(command);
+        self.run(arguments).await.map(drop)
+    }
+
     pub async fn kill_server(&self) -> Result<()> {
         match self.run(["kill-server"]).await {
             Err(error) if !is_no_server(&error) => Err(error),

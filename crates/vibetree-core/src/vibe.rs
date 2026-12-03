@@ -156,6 +156,12 @@ impl VibeId {
     }
 }
 
+/// The tmux session of a vibetree's UI. Vibe sessions start with `vt-`,
+/// so the two can never collide.
+pub fn ui_session_name(vibetree: &str) -> String {
+    format!("vtui-{vibetree}")
+}
+
 impl fmt::Display for VibeId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}/{}", self.host, self.vibetree)?;

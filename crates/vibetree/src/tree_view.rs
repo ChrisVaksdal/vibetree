@@ -226,6 +226,8 @@ mod tests {
             status,
             status_since: None,
             tmux_session: None,
+            pane: None,
+            worktree_tag: None,
             always: false,
         }
     }

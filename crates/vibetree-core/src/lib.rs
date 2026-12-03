@@ -11,4 +11,4 @@ pub mod protocol;
 pub mod vibe;
 
 pub use name::Name;
-pub use vibe::{Runner, VibeId, VibePath, VibeStatus, WorktreeTag};
+pub use vibe::{Runner, VibeId, VibePath, VibeStatus, WorktreeTag, ui_session_name};

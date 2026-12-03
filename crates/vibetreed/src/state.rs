@@ -49,6 +49,10 @@ pub struct VibeRecord {
     pub hook_status: Option<VibeStatus>,
     #[serde(default)]
     pub hook_status_since: Option<u64>,
+    /// The commit a VibeTree-created worktree started from, to tell a merged
+    /// branch from one with no work yet.
+    #[serde(default)]
+    pub base_commit: Option<String>,
 }
 
 /// Everything needed to start a spawned vibe again after a restart.

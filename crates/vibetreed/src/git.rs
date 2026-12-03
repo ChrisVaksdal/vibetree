@@ -256,6 +256,18 @@ pub async fn unsaved_work(worktree: &Path, default_branch: &str) -> Result<Vec<S
     Ok(reasons)
 }
 
+pub async fn head_commit(path: &Path) -> Result<String> {
+    run(path, &["rev-parse", "HEAD"]).await
+}
+
+pub async fn is_ancestor(repository: &Path, ancestor: &str, descendant: &str) -> bool {
+    succeeds(
+        repository,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )
+    .await
+}
+
 pub async fn remove_worktree(repository: &Path, worktree: &Path, force: bool) -> Result<()> {
     let path = worktree.to_string_lossy();
     let mut arguments = vec!["worktree", "remove"];

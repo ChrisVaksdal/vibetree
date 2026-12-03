@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::name::Name;
-use crate::vibe::{Runner, VibePath, VibeStatus};
+use crate::vibe::{Runner, VibePath, VibeStatus, WorktreeTag};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -130,6 +130,10 @@ pub struct VibeNode {
     pub status_since: Option<u64>,
     /// The tmux session, when one exists.
     pub tmux_session: Option<String>,
+    /// tmux pane id of the runner, while it has one.
+    pub pane: Option<String>,
+    /// Cleanup tag, for vibes with a worktree.
+    pub worktree_tag: Option<WorktreeTag>,
     /// Whether the daemon keeps this vibe running.
     pub always: bool,
 }
@@ -180,6 +184,8 @@ mod tests {
             status: Some(VibeStatus::Exited { code: Some(1) }),
             status_since: Some(1_800_000_000),
             tmux_session: None,
+            pane: None,
+            worktree_tag: None,
             always: true,
         });
         let json = serde_json::to_string(&response).unwrap();

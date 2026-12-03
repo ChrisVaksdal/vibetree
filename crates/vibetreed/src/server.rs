@@ -39,7 +39,7 @@ pub async fn serve(daemon: Daemon) -> Result<()> {
                 interval.tick().await;
                 let mut daemon = daemon.lock().await;
                 daemon.reload_if_changed();
-                if let Err(error) = daemon.supervise().await {
+                if let Err(error) = daemon.tick().await {
                     log(format!("supervisor: {error:#}"));
                 }
             }
