@@ -108,15 +108,17 @@ The host is part of the id from the start, so subtrees on remote hosts can later
 Cargo workspace:
 
 - `vibetree-core`: domain types, config schema, RPC protocol. No I/O.
-- `vibetreed`: daemon. Owns state, tmux, worktrees, containers, MCP server, summarizer.
+- `vibetreed`: daemon, **one per vibetree**. Owns state, tmux, worktrees, containers, MCP server, summarizer. The CLI starts it in the background on first use; it logs to `~/.local/state/vibetree/<vibetree>/daemon.log` and keeps state in `state.json` next to it. Its socket is `$XDG_RUNTIME_DIR/vibetree/<vibetree>.sock`. One daemon per vibetree keeps vibetrees isolated (a crash or a bad config affects one tree); a remote host simply runs one daemon per vibetree it hosts.
 - `vibetree`: single binary for the TUI (`vibetree`), the CLI (`vibetree spawn`, `vibetree ls`, and so on), the hook entry point (`vibetree hook <event>`) and the remote bridge (`vibetree proxy`).
 
 Libraries: `ratatui` + `crossterm` (TUI), `tokio` (async), `serde` + `toml` (config), `toml_edit` (writing config), `rmcp` or similar for the MCP server (to be evaluated).
 
 ### 3.2 tmux layout
 
+- VibeTree runs **its own tmux server** (`tmux -L vibetree`), so its sessions do not mix with yours and it can set server options freely. Your `~/.tmux.conf` still applies.
 - Each vibe with a runner has its own detached tmux session. Group vibes have none. Sessions survive daemon restarts, closed terminals and dropped SSH connections.
-- The session name (`vt-<vibetree>-<path>`) is for display only. Names may contain `-`, so it cannot be parsed back. The full vibe id is stored in a tmux session option, which is what recovery reads.
+- The session name (`vt-<vibetree>-<path>`) is for display only. Names may contain `-`, so it cannot be parsed back. The full vibe id is stored in the session option `@vibetree_id`, and each pane carries `@vibetree_role` (`main` or `shell`). Recovery reads those. Panes are addressed by id, never by window index, because `base-index` varies.
+- `remain-on-exit` is on, so an exited runner keeps its pane, its last output and its exit status until it is started again.
 - **Companion shell** (see 2.3) for `claude` vibes in a repo:
   - Placement is configurable: `window` (a second tab in the same session, the default), `split` (beside the agent) or `none`.
   - By default it runs **on the host**, even when the agent runs in a container. That is where git credentials, SSH keys and tools that devcontainers often lack are available.
@@ -182,9 +184,13 @@ Each hook runs `vibetree hook <event>`, which reads the hook JSON from stdin and
 
 The hook must never block or fail the agent. If the daemon is unreachable it exits 0 at once.
 
-**`command` and `shell` vibes** get process status from tmux (`pane_dead`, `pane_dead_status`).
+**`command` and `shell` vibes** get process status from tmux (`pane_dead`, `pane_dead_status`). Until M2, `claude` vibes do too (running, or exited).
 
-To verify: the exact CLI flags for injecting settings and MCP config per session (`--settings`, `--mcp-config`).
+Claude Code flags used (verified against 2.1.335):
+
+- `--session-id <uuid>`: each `claude` vibe gets a fixed session id, kept in daemon state. When a transcript for it exists under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR`), the next start uses `--resume <uuid>` instead, so a vibe continues its conversation after the session ends or the machine reboots. The prompt is only sent to a fresh session.
+- `--name <vibetree>/<path>`: display name in the prompt box and `/resume` picker.
+- `--settings <file-or-json>` and `--mcp-config`: hooks (M2) and the MCP server (M4), per session.
 
 ### 3.4 Summaries
 
@@ -257,6 +263,8 @@ The parent's nearest template decides the runner and defaults. If the template h
 | Branch already checked out elsewhere | Refuse with a clear error (git allows one worktree per branch) |
 
 Without a prompt, a `claude` vibe starts interactively and waits for you. With one, the prompt is sent as the first message.
+
+In the CLI, vibe paths are written like `work-force/layout-42`, and `/` is the stem. The name `shell` is reserved for companion shells.
 
 `vibetree adopt <parent> <worktree-path>` turns an existing worktree into a spawned vibe, so work started by hand can join the tree.
 
@@ -451,7 +459,7 @@ No clock widget. The terminal already shows the time.
 ### v0: local tree
 
 - [x] M0. Cargo workspace, core types (names, vibe ids, runners, statuses), config loading and validation of repos and the vibe tree (`vibetree config check`).
-- [ ] M1. Daemon: socket, state store, declared vibes from config, `spawn` and `adopt` from templates, the `claude`, `shell` and `command` runners in tmux, companion shells, git worktrees (relative paths, inside the repo), recovery after restart, `vibetree init` and `vibetree repo add`.
+- [x] M1. Daemon: socket, state store, declared vibes from config, `spawn` and `adopt` from templates, the `claude`, `shell` and `command` runners in tmux, companion shells, git worktrees (relative paths, inside the repo), recovery after restart, `start = "always"` supervision, config reload, `vibetree init` and `vibetree repo add`. Container environments are resolved but not used yet: everything runs on the host until v1.
 - [ ] M2. `vibetree hook` and event bus: hook-driven statuses, process status for other runners.
 - [ ] M3. TUI: tree, capture-pane previews, pin, needs-input badges, worktree tags and manual removal. Prototype both attach modes (swap-pane and switch-client plus popup tree), then pick one and record why.
 - [ ] M4. MCP server (3.5) and a stem orchestrator.
@@ -485,3 +493,5 @@ Decided:
 - Worktrees are removed manually only, with clear tags (3.8).
 - `claude` vibes in a repo get a companion shell, on the host by default (3.2).
 - Repos live in config, spawned vibes in daemon state (3.7).
+- One daemon per vibetree, on its own tmux server (3.1, 3.2).
+- `claude` vibes have fixed session ids and resume (3.3).
