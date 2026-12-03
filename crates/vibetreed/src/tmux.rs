@@ -324,6 +324,13 @@ impl Tmux {
         self.run(arguments).await.map(drop)
     }
 
+    /// Binds a key without the prefix, on this server only.
+    pub async fn bind_root(&self, key: &str, command: &[&str]) -> Result<()> {
+        let mut arguments = vec!["bind-key", "-n", key];
+        arguments.extend_from_slice(command);
+        self.run(arguments).await.map(drop)
+    }
+
     pub async fn kill_server(&self) -> Result<()> {
         match self.run(["kill-server"]).await {
             Err(error) if !is_no_server(&error) => Err(error),

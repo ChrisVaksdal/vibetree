@@ -36,7 +36,7 @@ const PANE_BORDER_FORMAT: &str = concat!(
     "#{?#{==:#{@vibetree_role},slot},no vibe open,",
     "#{s|^[^/]*/[^/]*/||:@vibetree_id}#{?#{==:#{@vibetree_role},shell}, (shell),}}}",
     "#{?pane_active,#{?#{==:#{@vibetree_role},ui},,",
-    "   #[fg=yellow]#{prefix} t: back to the tree#[default]},} ",
+    "   #[fg=yellow]Ctrl+Right: back to the tree#[default]},} ",
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

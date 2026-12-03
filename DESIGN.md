@@ -165,6 +165,8 @@ What building swap showed:
 
 Moving between the tree and a vibe was the hardest part to understand in first use, so both modes now follow one rule: `Enter` goes into a vibe, `prefix t` comes back to the tree (in swap mode it focuses the tree pane, in switch mode it switches session and focuses the tree). Where keys go is always shown: the tree's header line and a dimmed tree when it lacks focus (the UI polls tmux's `pane_active`; terminal focus events would also fire when the whole terminal loses focus), a `KEYS GO HERE` pane title in the UI window, and a `prefix t: tree` hint in vibe sessions' status lines.
 
+First use also showed that VibeTree is often started inside the user's own tmux, with the same prefix, so the outer tmux takes `prefix t`. Hence `Ctrl+Left`/`Ctrl+Right`: root-table keys that move between the two columns of the UI window and pass through (`send-keys`) everywhere else.
+
 What building switch showed: it needed no recovery code at all, and the popup plus badge make the hidden tree less of a problem than expected.
 
 Not decided yet. Both need a week of real use; the choice goes here with the reason.

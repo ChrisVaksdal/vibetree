@@ -86,6 +86,12 @@ fn focus_line(app: &App) -> Line<'static> {
                 display(&node.path)
             )));
         }
+        if let Some(shown) = app.shown_node() {
+            spans.push(Span::styled(
+                format!("   Ctrl+Left: into {}", display(&shown.path)),
+                dim,
+            ));
+        }
         Line::from(spans)
     } else {
         let target = app
@@ -94,10 +100,10 @@ fn focus_line(app: &App) -> Line<'static> {
         Line::from(vec![
             Span::styled(format!(" keys go to {target}.  "), dim),
             Span::styled(
-                format!("{} t", app.prefix()),
+                "Ctrl+Right",
                 Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(": back to the tree", dim),
+            Span::styled(format!(" or {} t: back to the tree", app.prefix()), dim),
         ])
     }
 }

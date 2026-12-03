@@ -1397,7 +1397,40 @@ async fn bind_keys(tmux: &Tmux) -> Result<()> {
          \"{executable} -f '#{{@vibetree_config}}' ui --popup '#{{client_name}}'\""
     );
     tmux.bind("t", &["run-shell", "-b", &to_ui]).await?;
-    tmux.bind("T", &["run-shell", "-b", &popup]).await
+    tmux.bind("T", &["run-shell", "-b", &popup]).await?;
+
+    // Ctrl+arrows move between the columns of the UI window: the vibe on
+    // the left, the tree on the right. They need no prefix, so they also
+    // work when VibeTree's tmux runs inside another tmux with the same
+    // prefix. Everywhere else they pass through, so word jumps in Claude's
+    // prompt and the shell keep working; the one key taken is Ctrl+Right
+    // inside a vibe shown in the UI.
+    let in_ui = "#{@vibetree_tree_pane}";
+    let on_tree = "#{==:#{pane_id},#{@vibetree_tree_pane}}";
+    let to_tree = format!("#{{&&:{in_ui},#{{!:{on_tree}}}}}");
+    let to_vibe = format!("#{{&&:{on_tree},#{{>:#{{window_panes}},1}}}}");
+    tmux.bind_root(
+        "C-Right",
+        &[
+            "if-shell",
+            "-F",
+            &to_tree,
+            "select-pane -R",
+            "send-keys C-Right",
+        ],
+    )
+    .await?;
+    tmux.bind_root(
+        "C-Left",
+        &[
+            "if-shell",
+            "-F",
+            &to_vibe,
+            "select-pane -L",
+            "send-keys C-Left",
+        ],
+    )
+    .await
 }
 
 /// The vibe a pane's session belongs to. Sessions from older versions only
