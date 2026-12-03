@@ -1,4 +1,5 @@
 mod config_check;
+mod located;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -36,7 +37,7 @@ enum ConfigCommand {
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
     let result = match arguments.command {
-        Command::Config(ConfigCommand::Check { file }) => config_check::run(file),
+        Command::Config(ConfigCommand::Check { file }) => config_check::run(file.as_deref()),
     };
     match result {
         Ok(code) => code,

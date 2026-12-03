@@ -1,21 +1,17 @@
 //! `vibetree config check`: validates the config, then checks it against the
 //! filesystem (repositories and referenced files exist) and prints the tree.
 
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
-use vibetree_core::config::{
-    CONFIG_FILE_NAME, Config, ConfigError, Prompt, ResolvedEnvironment, StartPolicy, Vibe,
-};
+use anyhow::{Context, Result};
+use vibetree_core::config::{Config, ConfigError, Prompt, ResolvedEnvironment, StartPolicy, Vibe};
 
-pub fn run(file: Option<PathBuf>) -> Result<ExitCode> {
-    let path = match file {
-        Some(path) => path,
-        None => find_config(&env::current_dir()?)?,
-    };
+use crate::located;
+
+pub fn run(file: Option<&Path>) -> Result<ExitCode> {
+    let path = located::config_path(file)?;
     let text =
         fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
 
@@ -34,8 +30,7 @@ pub fn run(file: Option<PathBuf>) -> Result<ExitCode> {
         }
     };
 
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let root = config.root(home.as_deref());
+    let root = located::resolve_root(&path, &config);
     let mut problems = Vec::new();
 
     println!("{}", path.display());
@@ -147,18 +142,4 @@ fn print_vibe(config: &Config, vibe: &Vibe, depth: usize) {
     for child in config.children(&vibe.path) {
         print_vibe(config, child, depth + 1);
     }
-}
-
-/// The nearest `vibetree.toml` in `start` or one of its parents.
-fn find_config(start: &Path) -> Result<PathBuf> {
-    for directory in start.ancestors() {
-        let candidate = directory.join(CONFIG_FILE_NAME);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    bail!(
-        "no {CONFIG_FILE_NAME} found in {} or its parents",
-        start.display()
-    )
 }

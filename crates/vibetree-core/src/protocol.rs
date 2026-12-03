@@ -1,0 +1,167 @@
+//! Messages between the CLI or TUI and `vibetreed`.
+//!
+//! Transport: one connection per request over the daemon's unix socket. The
+//! client writes one JSON [`Request`] line, the daemon answers with one JSON
+//! [`Response`] line and closes the connection.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::name::Name;
+use crate::vibe::{Runner, VibePath, VibeStatus};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case")]
+pub enum Request {
+    Ping,
+    /// The whole tree, in tree order.
+    List,
+    Start {
+        vibe: VibePath,
+    },
+    Stop {
+        vibe: VibePath,
+    },
+    Spawn(SpawnRequest),
+    Adopt(AdoptRequest),
+    /// Remove a spawned vibe and its worktree.
+    Remove {
+        vibe: VibePath,
+        force: bool,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnRequest {
+    pub parent: VibePath,
+    pub name: Name,
+    pub repository: Option<Name>,
+    pub branch: Option<String>,
+    pub base: Option<String>,
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptRequest {
+    pub parent: VibePath,
+    /// An existing worktree of one of the vibetree's repositories.
+    pub worktree: PathBuf,
+    /// Default: the worktree's directory name.
+    pub name: Option<Name>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum Response {
+    Pong(DaemonInfo),
+    Tree {
+        vibes: Vec<VibeNode>,
+    },
+    Vibe(VibeNode),
+    Done {
+        /// What happened, for the user.
+        note: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub protocol_version: u32,
+    pub vibetree: Name,
+    pub host: Name,
+    /// The config file the daemon serves.
+    pub config: PathBuf,
+    pub process_id: u32,
+    /// tmux socket name (`tmux -L <name>`).
+    pub tmux_socket: String,
+}
+
+/// Where a vibe in the tree comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// From `vibetree.toml`.
+    Declared,
+    /// Created at runtime from a template, kept in daemon state.
+    Spawned,
+    /// The automatic companion shell of its parent.
+    Companion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VibeNode {
+    pub path: VibePath,
+    pub origin: Origin,
+    pub description: Option<String>,
+    /// `None`: a group.
+    pub runner: Option<Runner>,
+    pub repository: Option<Name>,
+    /// Where the runner runs, once known.
+    pub directory: Option<PathBuf>,
+    pub worktree: Option<Worktree>,
+    /// `None` for groups.
+    pub status: Option<VibeStatus>,
+    /// The tmux session, when one exists.
+    pub tmux_session: Option<String>,
+    /// Whether the daemon keeps this vibe running.
+    pub always: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub branch: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_round_trip_as_tagged_json() {
+        let request = Request::Spawn(SpawnRequest {
+            parent: "work-force".parse().unwrap(),
+            name: Name::new("layout-42").unwrap(),
+            repository: None,
+            branch: None,
+            base: None,
+            prompt: Some("Fix the layout".into()),
+        });
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.starts_with(r#"{"method":"spawn","parent":"work-force""#));
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
+
+        let json = serde_json::to_string(&Request::Stop {
+            vibe: "".parse().unwrap(),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"method":"stop","vibe":""}"#);
+    }
+
+    #[test]
+    fn responses_round_trip() {
+        let response = Response::Vibe(VibeNode {
+            path: "fw-watch".parse().unwrap(),
+            origin: Origin::Declared,
+            description: None,
+            runner: Some(Runner::Command {
+                command: "make".into(),
+            }),
+            repository: None,
+            directory: None,
+            worktree: None,
+            status: Some(VibeStatus::Exited { code: Some(1) }),
+            tmux_session: None,
+            always: true,
+        });
+        let json = serde_json::to_string(&response).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
+    }
+}

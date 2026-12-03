@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::name::Name;
@@ -41,7 +41,7 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Vibetree {
     pub name: Name,
-    /// As written in the file. Use [`Config::root`] to expand `~`.
+    /// As written in the file. Use [`Config::root`] to resolve it.
     pub root: PathBuf,
 }
 
@@ -52,7 +52,7 @@ pub struct Summaries {
     pub debounce_seconds: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellLocation {
     /// A second tmux window (tab) in the vibe's session.
@@ -313,9 +313,14 @@ impl Config {
         raw.validate().map_err(ConfigError::Invalid)
     }
 
-    /// The vibetree root with a leading `~` expanded to `home`.
-    pub fn root(&self, home: Option<&Path>) -> PathBuf {
-        expand_home(&self.vibetree.root, home)
+    /// The vibetree root: a leading `~` expands to `home`, and a relative
+    /// root is relative to the directory that holds the config file.
+    pub fn root(&self, config_directory: &Path, home: Option<&Path>) -> PathBuf {
+        config_directory
+            .join(expand_home(&self.vibetree.root, home))
+            .components()
+            .filter(|component| *component != Component::CurDir)
+            .collect()
     }
 
     pub fn repository(&self, name: &str) -> Option<&Repository> {
@@ -565,9 +570,6 @@ impl RawConfig {
             }
         }
 
-        if self.repositories.is_empty() {
-            issues.push("repository", "vibetree has no repositories");
-        }
         let mut repositories: Vec<Repository> = Vec::new();
         let mut seen_repository_names = BTreeSet::new();
         for (index, raw) in self.repositories.into_iter().enumerate() {
@@ -1210,17 +1212,29 @@ mod tests {
     }
 
     #[test]
-    fn expands_home_in_root() {
-        let config = Config::parse(
-            "[vibetree]\nname = \"orbit\"\nroot = \"~/src/orbit\"\n\
-             [[repository]]\nname = \"web\"\n",
-        )
-        .unwrap();
+    fn resolves_root() {
+        let config = |root: &str| {
+            Config::parse(&format!(
+                "[vibetree]\nname = \"orbit\"\nroot = \"{root}\"\n"
+            ))
+            .unwrap()
+        };
+        let directory = Path::new("/configs");
+        let home = Some(Path::new("/home/me"));
         assert_eq!(
-            config.root(Some(Path::new("/home/me"))),
+            config("~/src/orbit").root(directory, home),
             PathBuf::from("/home/me/src/orbit")
         );
-        assert_eq!(config.root(None), PathBuf::from("~/src/orbit"));
+        assert_eq!(config(".").root(directory, home), PathBuf::from("/configs"));
+        assert_eq!(
+            config("./src").root(directory, home),
+            PathBuf::from("/configs/src")
+        );
+        assert_eq!(config("/src").root(directory, home), PathBuf::from("/src"));
+        assert_eq!(
+            config("~/x").root(directory, None),
+            PathBuf::from("/configs/~/x")
+        );
     }
 
     #[test]
@@ -1319,11 +1333,9 @@ mod tests {
     }
 
     #[test]
-    fn requires_a_repository() {
-        assert_eq!(
-            issues_in("[vibetree]\nname = \"orbit\"\nroot = \"/src\"\n"),
-            ["repository: vibetree has no repositories"]
-        );
+    fn repositories_are_optional() {
+        let config = Config::parse("[vibetree]\nname = \"orbit\"\nroot = \"/src\"\n").unwrap();
+        assert!(config.repositories.is_empty());
     }
 
     #[test]

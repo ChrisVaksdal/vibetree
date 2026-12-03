@@ -95,6 +95,19 @@ impl FromStr for VibePath {
     }
 }
 
+impl Serialize for VibePath {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for VibePath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 /// Globally unique vibe id: `<host>/<vibetree>[/<path>]`.
 ///
 /// The host is part of the id from the start so that subtrees on remote

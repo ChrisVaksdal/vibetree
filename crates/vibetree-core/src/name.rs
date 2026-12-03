@@ -5,9 +5,9 @@ use thiserror::Error;
 /// Maximum length of a [`Name`].
 pub const MAXIMUM_NAME_LENGTH: usize = 64;
 
-/// A name used for workspaces, repositories, agents and caches.
+/// A name used for vibetrees, vibes, repositories, caches and hosts.
 ///
-/// Names end up in tmux session names, branch names, file paths and agent
+/// Names end up in tmux session names, branch names, file paths and vibe
 /// ids, so they are restricted to ASCII letters, digits, `-` and `_`, and
 /// must start with a letter or digit.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,6 +57,46 @@ impl fmt::Display for Name {
     }
 }
 
+impl std::str::FromStr for Name {
+    type Err = NameError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
+impl serde::Serialize for Name {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Name {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Turns arbitrary text (a directory name, a host name) into a [`Name`]:
+/// invalid characters become `-`, and the result is trimmed to length.
+/// Returns `None` if nothing usable is left.
+pub fn sanitize(value: &str) -> Option<Name> {
+    let replaced: String = value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = replaced.trim_start_matches(['-', '_']);
+    let shortened: String = trimmed.chars().take(MAXIMUM_NAME_LENGTH).collect();
+    Name::new(shortened.trim_end_matches('-')).ok()
+}
+
 impl AsRef<str> for Name {
     fn as_ref(&self) -> &str {
         &self.0
@@ -72,6 +112,13 @@ mod tests {
         for value in ["orbit", "orbit-web", "task_42", "42"] {
             assert!(Name::new(value).is_ok(), "{value}");
         }
+    }
+
+    #[test]
+    fn sanitizes() {
+        assert_eq!(sanitize("devbox.local").unwrap().as_str(), "devbox-local");
+        assert_eq!(sanitize(".hidden repo").unwrap().as_str(), "hidden-repo");
+        assert_eq!(sanitize("..."), None);
     }
 
     #[test]
