@@ -3,6 +3,7 @@
 //! This crate does no I/O. Anything that touches the filesystem, tmux or the
 //! network is passed in by the caller.
 
+pub mod config;
 pub mod name;
 pub mod vibe;
 

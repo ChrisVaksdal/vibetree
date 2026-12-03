@@ -1,0 +1,94 @@
+# Example vibetree. Copy to vibetree.toml in the vibetree root.
+# See DESIGN.md sections 2 and 4.
+
+[vibetree]
+name = "orbit"
+root = "~/src/orbit"            # repository paths are relative to this
+
+[summaries]
+enabled = true                  # default: true
+model = "claude-haiku-5-5"
+debounce_seconds = 20
+
+# Shared caches: name = mount point inside containers.
+[caches]
+cargo = "/usr/local/cargo/registry"
+pnpm = "/root/.local/share/pnpm/store"
+
+# Default for claude vibes in a repository.
+[companion_shell]
+location = "window"             # window | split | none
+environment = "host"            # host | container
+
+# --- Repositories ------------------------------------------------------------
+
+[[repository]]
+name = "orbit-web"
+path = "orbit-web"              # default: the repository name
+default_branch = "main"         # default: detected
+# No environment: uses .devcontainer/ if present, otherwise the host.
+caches = ["pnpm"]
+
+[[repository]]
+name = "orbit-firmware"
+environment = { compose = "docker-compose.yml", service = "dev" }
+devices = ["/dev/ttyACM0"]
+caches = ["cargo"]
+companion_shell = { location = "split" }
+
+[[repository]]
+name = "orbit-tools"
+environment = "host"            # ignore the repository's devcontainer
+
+# --- Tree --------------------------------------------------------------------
+# Vibes are a flat list. Each names its parent by path (default: the stem),
+# and a parent must be declared before its children.
+
+[stem]                          # omit runner for no orchestrator
+runner = "claude"
+prompt_file = "prompts/orchestrator.md"
+
+[[vibe]]
+name = "router"
+description = "Routes questions and handoffs, summarizes state"
+runner = "claude"
+arguments = ["--model", "claude-haiku-5-5"]
+start = "always"                # always | on_demand (default)
+
+[[vibe]]
+name = "experts"                # no runner: a group
+description = "Answer questions about their repositories"
+
+[[vibe]]
+name = "web-expert"
+parent = "experts"
+runner = "claude"
+repository = "orbit-web"
+prompt_file = "prompts/web-expert.md"
+
+[[vibe]]
+name = "firmware-expert"
+parent = "experts"
+runner = "claude"
+repository = "orbit-firmware"
+prompt_file = "prompts/firmware-expert.md"
+
+[[vibe]]
+name = "housekeeping"
+description = "Picks up handoffs and deferred tasks"
+template = { runner = "claude", worktree = true }
+
+[[vibe]]
+name = "work-force"
+description = "Agents working on tasks"
+template = { runner = "claude", repositories = ["orbit-web", "orbit-firmware"], branch_prefix = "agent/" }
+
+[[vibe]]
+name = "fw-watch"
+runner = "command"
+command = "cargo watch -x check"
+repository = "orbit-firmware"
+start = "always"
+
+[widgets]
+right_rail = ["selected_vibe", "git", "system", "scratch"]
