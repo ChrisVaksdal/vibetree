@@ -802,6 +802,13 @@ impl Daemon {
             self.tmux.kill_session(session).await?;
         }
 
+        if let Some(lost) = self.tmux.lost_directory().await {
+            bail!(
+                "VibeTree's tmux server runs in {lost}, which was deleted, so tmux would start {} there instead of in its own folder. Restart the server: quit the UI, run `tmux -L {} kill-server`, then open VibeTree again (claude vibes resume)",
+                display_path(path),
+                self.tmux.socket()
+            );
+        }
         let spec = self.ensure_declared_worktree(spec).await?;
         let directory = self.directory(&spec)?;
         if !directory.is_dir() {

@@ -41,7 +41,7 @@ pub fn run(plan: &str, command: Vec<String>) -> Result<ExitCode> {
     });
 
     let mut exec = Command::new("devcontainer");
-    exec.arg("exec");
+    exec.current_dir(&plan.workspace).arg("exec");
     selection_arguments(&mut exec, &plan);
     for (name, value) in &plan.environment {
         exec.arg("--remote-env")
@@ -96,8 +96,10 @@ fn up(plan: &ContainerPlan) -> Result<Container> {
         "vibetree: starting the container for {}",
         plan.workspace.display()
     );
+    // devcontainer fails without a working folder, and the pane's may be
+    // gone; the repository's always exists.
     let mut command = Command::new("devcontainer");
-    command.arg("up");
+    command.current_dir(&plan.workspace).arg("up");
     selection_arguments(&mut command, plan);
     for mount in &plan.mounts {
         command.arg("--mount").arg(mount);

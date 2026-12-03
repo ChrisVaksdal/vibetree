@@ -75,6 +75,8 @@ pub fn launch(config: Option<&Path>) -> Result<()> {
             .args(["-f", &config_path, "ui"])
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
+            // The server may start here: see `Tmux::run` in vibetreed.
+            .current_dir("/")
             .status()?;
         if !status.success() {
             return Err(anyhow!("cannot start the UI session"));

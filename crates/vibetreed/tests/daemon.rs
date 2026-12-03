@@ -718,3 +718,54 @@ async fn worktrees_need_no_git_extension_and_old_ones_are_repaired() {
         "{listing}"
     );
 }
+
+/// tmux ignores `-c` once its server's own folder is deleted, which a
+/// removed worktree did when the server had been started from it. The
+/// daemon starts the server from `/`, and refuses to start vibes on a
+/// server that lost its folder.
+#[tokio::test]
+async fn a_tmux_server_without_its_folder_is_reported() {
+    let fixture = fixture("lost-folder");
+    let mut daemon = fixture.open();
+    daemon.start(&path("console")).await.unwrap();
+    let server_directory = |daemon: &Daemon| {
+        let process = Command::new("tmux")
+            .args([
+                "-L",
+                daemon.tmux().socket(),
+                "display-message",
+                "-p",
+                "#{pid}",
+            ])
+            .output()
+            .unwrap();
+        let process = String::from_utf8_lossy(&process.stdout).trim().to_owned();
+        std::fs::read_link(format!("/proc/{process}/cwd")).unwrap()
+    };
+    assert_eq!(server_directory(&daemon), Path::new("/"));
+    daemon.stop(&path("console")).await.unwrap();
+
+    // A server started by someone else, from a folder that then goes away.
+    let _ = Command::new("tmux")
+        .args(["-L", daemon.tmux().socket(), "kill-server"])
+        .output();
+    let doomed = fixture.root().join("doomed");
+    std::fs::create_dir(&doomed).unwrap();
+    let started = Command::new("tmux")
+        .args([
+            "-L",
+            daemon.tmux().socket(),
+            "new-session",
+            "-d",
+            "-s",
+            "other",
+        ])
+        .current_dir(&doomed)
+        .status()
+        .unwrap();
+    assert!(started.success());
+    std::fs::remove_dir(&doomed).unwrap();
+
+    let error = daemon.start(&path("console")).await.unwrap_err();
+    assert!(error.to_string().contains("kill-server"), "{error:#}");
+}

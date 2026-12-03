@@ -86,6 +86,10 @@ impl Tmux {
     {
         let mut command = Command::new("tmux");
         command.arg("-L").arg(&self.socket).args(arguments);
+        // A server started by this command keeps this folder as its own.
+        // If that folder is deleted (a removed worktree), tmux 3.8 ignores
+        // `-c` and starts every new pane in the deleted folder.
+        command.current_dir("/");
         for variable in SCRUBBED_VARIABLES {
             command.env_remove(variable);
         }
@@ -99,6 +103,15 @@ impl Tmux {
     }
 
     /// All panes on the server. Empty when no server is running.
+    /// The server's own folder, if it has been deleted. tmux then starts
+    /// new panes there whatever `-c` says, until the server restarts.
+    pub async fn lost_directory(&self) -> Option<String> {
+        let process = self.run(["display-message", "-p", "#{pid}"]).await.ok()?;
+        let directory = std::fs::read_link(format!("/proc/{}/cwd", process.trim())).ok()?;
+        let directory = directory.to_string_lossy().into_owned();
+        directory.strip_suffix(" (deleted)").map(str::to_owned)
+    }
+
     pub async fn panes(&self) -> Result<Vec<Pane>> {
         // The pane id goes last: it is never empty, so trimming the output
         // cannot drop an empty trailing field.
@@ -399,7 +412,12 @@ impl Tmux {
     }
 }
 
+/// No server, or one that shut down while the command ran: killing the
+/// last pane ends the server, and a kill-session racing it gets "server
+/// exited unexpectedly".
 fn is_no_server(error: &anyhow::Error) -> bool {
     let message = error.to_string();
-    message.contains("no server running") || message.contains("error connecting to")
+    message.contains("no server running")
+        || message.contains("error connecting to")
+        || message.contains("server exited unexpectedly")
 }
