@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use vibetree_core::locations::Locations;
 use vibetree_core::protocol::Request;
 use vibetree_core::{Name, VibePath};
@@ -39,10 +39,6 @@ struct Arguments {
 enum Command {
     /// Run the UI in this terminal (`vibetree` alone opens it in tmux).
     Ui {
-        /// How Enter shows a vibe. Default: swap inside VibeTree's tmux
-        /// server, switch elsewhere.
-        #[arg(long, value_enum)]
-        attach: Option<AttachModeArgument>,
         /// Run as the popup of this tmux client (used by `prefix T`).
         #[arg(long, value_name = "CLIENT")]
         popup: Option<String>,
@@ -105,14 +101,6 @@ enum Command {
     Hook,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum AttachModeArgument {
-    /// Swap the vibe's pane into the UI window, left of the tree.
-    Swap,
-    /// Switch the terminal to the vibe's own session.
-    Switch,
-}
-
 #[derive(Args)]
 struct Spawn {
     #[arg(value_parser = parse_vibe)]
@@ -173,13 +161,9 @@ fn main() -> ExitCode {
         return exit(ui::launch(file).map(|()| ExitCode::SUCCESS));
     };
     let result = match command {
-        Command::Ui { attach, popup } => ui::run(
+        Command::Ui { popup } => ui::run(
             file,
             ui::Options {
-                attach_mode: attach.map(|mode| match mode {
-                    AttachModeArgument::Swap => ui::AttachMode::Swap,
-                    AttachModeArgument::Switch => ui::AttachMode::Switch,
-                }),
                 popup_client: popup,
             },
         ),

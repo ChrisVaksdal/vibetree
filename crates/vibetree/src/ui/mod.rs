@@ -1,10 +1,8 @@
-//! The terminal UI (DESIGN.md 4): the tree, previews, pinned vibes and
-//! actions, with two ways to show a vibe (DESIGN.md 3.4):
-//! - swap: the vibe's pane is swapped into a slot left of the tree
-//! - switch: the terminal switches to the vibe's own session; `prefix t`
-//!   comes back, `prefix T` opens the tree as a popup
-//!
-//! Both are prototypes; `a` switches between them at runtime.
+//! The terminal UI (DESIGN.md 5): the tree, previews, pinned vibes and
+//! actions. A vibe opens beside the tree: its pane is swapped into a slot
+//! left of the tree (DESIGN.md 3.2). Where that is impossible, as in the
+//! `prefix T` popup or outside VibeTree's tmux server, the terminal
+//! switches to the vibe's own session instead.
 
 mod tmux;
 mod view;
@@ -36,17 +34,10 @@ const PANE_BORDER_FORMAT: &str = concat!(
     "#{?#{==:#{@vibetree_role},slot},no vibe open,",
     "#{s|^[^/]*/[^/]*/||:@vibetree_id}#{?#{==:#{@vibetree_role},shell}, (shell),}}}",
     "#{?pane_active,#{?#{==:#{@vibetree_role},ui},,",
-    "   #[fg=yellow]Ctrl+Right: back to the tree#[default]},} ",
+    "   #[fg=yellow]Ctrl+Shift+Right: back to the tree#[default]},} ",
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttachMode {
-    Swap,
-    Switch,
-}
-
 pub struct Options {
-    pub attach_mode: Option<AttachMode>,
     /// Running in a `display-popup` opened by this tmux client: Enter
     /// switches it to the vibe and closes the popup.
     pub popup_client: Option<String>,
@@ -145,8 +136,8 @@ pub struct App {
     nodes: Vec<VibeNode>,
     selected: Option<VibePath>,
     pinned: BTreeSet<VibePath>,
-    attach_mode: AttachMode,
-    /// Whether swap mode is possible: only in a pane of VibeTree's server.
+    /// The UI's own pane, when vibes can open beside it: in a pane of
+    /// VibeTree's tmux server, and not in a popup.
     own_pane: Option<String>,
     popup_client: Option<String>,
     slot: Option<Slot>,
@@ -174,18 +165,12 @@ impl App {
             .then(|| std::env::var("TMUX_PANE").ok())
             .flatten()
             .filter(|_| options.popup_client.is_none());
-        let attach_mode = match (options.attach_mode, &own_pane) {
-            (_, None) => AttachMode::Switch,
-            (Some(mode), Some(_)) => mode,
-            (None, Some(_)) => AttachMode::Swap,
-        };
         let mut app = Self {
             pinned: load_pinned(&session),
             session,
             tmux,
             nodes: Vec::new(),
             selected: None,
-            attach_mode,
             own_pane,
             popup_client: options.popup_client,
             slot: None,
@@ -346,10 +331,10 @@ impl App {
             self.slot = None;
         }
 
-        // Previews: the selected vibe (switch mode only, swap mode shows the
-        // real pane), then pinned ones.
+        // Previews: the selected vibe when it cannot open beside the tree,
+        // then pinned ones.
         let mut wanted: Vec<VibePath> = Vec::new();
-        if self.attach_mode == AttachMode::Switch
+        if !self.opens_beside()
             && let Some(selected) = &self.selected
         {
             wanted.push(selected.clone());
@@ -415,8 +400,9 @@ impl App {
         &self.previews
     }
 
-    pub fn attach_mode(&self) -> AttachMode {
-        self.attach_mode
+    /// Whether vibes open in the slot beside the tree.
+    pub fn opens_beside(&self) -> bool {
+        self.own_pane.is_some()
     }
 
     pub fn is_popup(&self) -> bool {
@@ -495,7 +481,6 @@ impl App {
             KeyCode::Char('s') => self.open_spawn_form(),
             KeyCode::Char('m') => self.open_send(),
             KeyCode::Char('p') => self.toggle_pin(),
-            KeyCode::Char('a') => self.toggle_attach_mode(),
             KeyCode::Char('r') => self.refresh(),
             _ => {}
         }
@@ -510,7 +495,7 @@ impl App {
         let last = rows.len() as isize - 1;
         let next = current.saturating_add(step).clamp(0, last) as usize;
         self.selected = Some(rows[next].path.clone());
-        if self.attach_mode == AttachMode::Switch {
+        if !self.opens_beside() {
             self.refresh();
         }
     }
@@ -527,28 +512,6 @@ impl App {
             Some(path) => self.selected = Some(path),
             None => self.note("nothing needs input"),
         }
-    }
-
-    fn toggle_attach_mode(&mut self) {
-        if self.own_pane.is_none() {
-            self.error("swap mode needs the UI to run inside VibeTree's tmux server");
-            return;
-        }
-        self.attach_mode = match self.attach_mode {
-            AttachMode::Swap => AttachMode::Switch,
-            AttachMode::Switch => AttachMode::Swap,
-        };
-        if self.attach_mode == AttachMode::Switch
-            && let Some(slot) = self.slot.take()
-        {
-            slot.close(&self.tmux);
-        }
-        let mode = match self.attach_mode {
-            AttachMode::Swap => "swap: vibes open left of the tree",
-            AttachMode::Switch => "switch: vibes open full screen, prefix t comes back",
-        };
-        self.note(format!("attach mode {mode}"));
-        self.refresh();
     }
 
     fn toggle_pin(&mut self) {
@@ -612,19 +575,17 @@ impl App {
             return;
         };
 
-        let result = match self.attach_mode {
-            AttachMode::Swap => self.swap_in(&pane),
-            AttachMode::Switch if self.is_popup() => {
-                let client = self.popup_client.clone();
-                self.quit = true;
-                self.tmux.switch_to(client.as_deref(), &pane)
-            }
-            AttachMode::Switch if self.own_pane.is_some() => self.tmux.switch_to(None, &pane),
-            AttachMode::Switch => {
-                self.attach_after_exit = Some(pane);
-                self.quit = true;
-                Ok(())
-            }
+        let result = if self.opens_beside() {
+            self.swap_in(&pane)
+        } else if self.is_popup() {
+            let client = self.popup_client.clone();
+            self.quit = true;
+            self.tmux.switch_to(client.as_deref(), &pane)
+        } else {
+            // Outside VibeTree's server: attach once the terminal is free.
+            self.attach_after_exit = Some(pane);
+            self.quit = true;
+            Ok(())
         };
         if let Err(error) = result {
             self.error(format!("{error:#}"));

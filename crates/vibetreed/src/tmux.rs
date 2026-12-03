@@ -331,6 +331,19 @@ impl Tmux {
         self.run(arguments).await.map(drop)
     }
 
+    /// Removes a root binding that an earlier VibeTree version made,
+    /// leaving the user's own bindings alone.
+    pub async fn unbind_root_if_ours(&self, key: &str) -> Result<()> {
+        let binding = self
+            .run(["list-keys", "-T", "root", key])
+            .await
+            .unwrap_or_default();
+        if binding.contains("@vibetree_") {
+            self.run(["unbind-key", "-n", key]).await?;
+        }
+        Ok(())
+    }
+
     pub async fn kill_server(&self) -> Result<()> {
         match self.run(["kill-server"]).await {
             Err(error) if !is_no_server(&error) => Err(error),

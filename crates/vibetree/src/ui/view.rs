@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wra
 use vibetree_core::protocol::{Origin, VibeNode};
 use vibetree_core::{VibePath, VibeStatus, WorktreeTag};
 
-use super::{App, AttachMode, SPAWN_LABELS, SpawnForm};
+use super::{App, SPAWN_LABELS, SpawnForm};
 use crate::tree_view::{age, status_text};
 use crate::vibes::display;
 
@@ -53,15 +53,12 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         ));
     }
-    let mode = match (app.is_popup(), app.attach_mode()) {
-        (true, _) => "popup",
-        (false, AttachMode::Swap) => "swap",
-        (false, AttachMode::Switch) => "switch",
-    };
-    spans.push(Span::styled(
-        format!("  attach: {mode}"),
-        Style::new().add_modifier(Modifier::DIM),
-    ));
+    if app.is_popup() {
+        spans.push(Span::styled(
+            "  popup, esc closes",
+            Style::new().add_modifier(Modifier::DIM),
+        ));
+    }
     let [title, focus] = Layout::vertical([Constraint::Length(1); 2]).areas(area);
     frame.render_widget(Line::from(spans), title);
     frame.render_widget(focus_line(app), focus);
@@ -77,9 +74,10 @@ fn focus_line(app: &App) -> Line<'static> {
     if app.has_focus() {
         let mut spans = vec![Span::styled(" KEYS GO HERE ", marker)];
         if let Some(node) = app.selected_node().filter(|node| node.runner.is_some()) {
-            let action = match app.attach_mode() {
-                AttachMode::Swap => "shows it on the left",
-                AttachMode::Switch => "switches to it",
+            let action = if app.opens_beside() {
+                "shows it on the left"
+            } else {
+                "switches to it"
             };
             spans.push(Span::raw(format!(
                 " Enter on {}: {action}, keys then go there",
@@ -88,7 +86,7 @@ fn focus_line(app: &App) -> Line<'static> {
         }
         if let Some(shown) = app.shown_node() {
             spans.push(Span::styled(
-                format!("   Ctrl+Left: into {}", display(&shown.path)),
+                format!("   Ctrl+Shift+Left: into {}", display(&shown.path)),
                 dim,
             ));
         }
@@ -100,7 +98,7 @@ fn focus_line(app: &App) -> Line<'static> {
         Line::from(vec![
             Span::styled(format!(" keys go to {target}.  "), dim),
             Span::styled(
-                "Ctrl+Right",
+                "Ctrl+Shift+Right",
                 Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" or {} t: back to the tree", app.prefix()), dim),
@@ -114,7 +112,7 @@ fn draw_body(frame: &mut Frame, app: &App, area: Rect) {
         draw_tree(frame, app, area);
         return;
     }
-    let selected_preview = app.attach_mode() == AttachMode::Switch
+    let selected_preview = !app.opens_beside()
         && previews
             .first()
             .is_some_and(|(path, _)| Some(path) == app.selected_node().map(|node| &node.path));
@@ -418,7 +416,6 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
                     ("x", "stop"),
                     ("X", "remove"),
                     ("p", "pin"),
-                    ("a", "mode"),
                     ("q", "quit"),
                 ];
                 let mut spans = vec![Span::raw(" ")];
