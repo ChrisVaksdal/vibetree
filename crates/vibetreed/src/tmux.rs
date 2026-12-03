@@ -8,6 +8,9 @@
 //! - pane option `@vibetree_role`: `main` or `shell`
 //! - session option `@vibetree_session_id`: the vibe whose home the session
 //!   is, so a pane swapped elsewhere still knows where it belongs
+//! - pane option `@vibetree_started`: when the pane's runner started, in
+//!   seconds since the Unix epoch. tmux keeps it across daemon restarts,
+//!   and tmux has no start time of its own for a pane.
 //!
 //! Sessions made before pane ids existed carry `@vibetree_id` as a session
 //! option; `#{@vibetree_id}` falls back to it, so they keep working.
@@ -22,6 +25,8 @@ use tokio::process::Command;
 
 pub const ROLE_MAIN: &str = "main";
 pub const ROLE_SHELL: &str = "shell";
+/// When the pane's runner started; see the module documentation.
+const STARTED_OPTION: &str = "@vibetree_started";
 
 /// Environment variables that must not leak from the daemon's own
 /// environment into vibe sessions.
@@ -50,6 +55,13 @@ pub struct Pane {
     pub activity: Option<u64>,
     /// Set by `vibetree container-exec` while it prepares the container.
     pub preparing: bool,
+    /// When the runner started (`@vibetree_started`). Missing on panes
+    /// made by older versions.
+    pub started: Option<u64>,
+    /// When the process exited, for a dead pane (`pane_dead_time`).
+    pub dead_since: Option<u64>,
+    /// The pane's process id (`pane_pid`).
+    pub process: Option<u32>,
 }
 
 /// Where the companion shell goes.
@@ -117,7 +129,7 @@ impl Tmux {
     pub async fn panes(&self) -> Result<Vec<Pane>> {
         // The pane id goes last: it is never empty, so trimming the output
         // cannot drop an empty trailing field.
-        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_session_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{@vibetree_preparing}\t#{pane_id}";
+        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_session_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{@vibetree_preparing}\t#{@vibetree_started}\t#{pane_dead_time}\t#{pane_pid}\t#{pane_id}";
         let output = match self.run(["list-panes", "-a", "-F", FORMAT]).await {
             Ok(output) => output,
             Err(error) if is_no_server(&error) => return Ok(Vec::new()),
@@ -136,6 +148,9 @@ impl Tmux {
                     dead_status,
                     activity,
                     preparing,
+                    started,
+                    dead_since,
+                    process,
                     pane_id,
                 ] = fields.as_slice()
                 else {
@@ -151,6 +166,9 @@ impl Tmux {
                     dead_status: dead_status.parse().ok(),
                     activity: activity.parse().ok(),
                     preparing: !preparing.is_empty(),
+                    started: started.parse().ok(),
+                    dead_since: dead_since.parse().ok(),
+                    process: process.parse().ok(),
                 })
             })
             .collect())
@@ -259,6 +277,7 @@ impl Tmux {
     }
 
     async fn tag_pane(&self, pane_id: &str, vibe_id: &str, role: &str) -> Result<()> {
+        let started = crate::state::now().to_string();
         self.run([
             "set-option",
             "-p",
@@ -273,6 +292,13 @@ impl Tmux {
             pane_id,
             "@vibetree_role",
             role,
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            pane_id,
+            STARTED_OPTION,
+            &started,
         ])
         .await
         .map(drop)

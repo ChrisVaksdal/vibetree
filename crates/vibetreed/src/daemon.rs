@@ -139,6 +139,24 @@ impl Live<'_> {
             .then_some(activity)
     }
 
+    /// When `status` began, from durable sources: the hook that set it
+    /// (kept in daemon state), or what tmux reports about the pane. None
+    /// when neither knows, for example for a dormant vibe.
+    fn since(&self, status: VibeStatus) -> Option<u64> {
+        if let Some((hook_status, since)) = self.hook
+            && hook_status == status
+        {
+            return Some(since);
+        }
+        let pane = self.main?;
+        match status {
+            VibeStatus::Exited { .. } => pane.dead_since,
+            VibeStatus::Starting | VibeStatus::Running => pane.started,
+            VibeStatus::Idle | VibeStatus::NeedsInput => self.quiet_since(),
+            VibeStatus::Dormant => None,
+        }
+    }
+
     fn is_alive(&self) -> bool {
         self.main.is_some_and(|pane| !pane.dead)
     }
@@ -497,19 +515,12 @@ impl Daemon {
         Ok(orphans)
     }
 
-    /// When the current status began: from the hook when the status comes
-    /// from one, otherwise from when the daemon first saw it.
+    /// When the current status began: from the hook or tmux (see
+    /// [`Live::since`]), otherwise from when this daemon first saw it.
     fn status_since(&self, path: &VibePath, live: &Live<'_>) -> u64 {
         let status = live.status();
-        if let Some((hook_status, since)) = live.hook {
-            if hook_status == status {
-                return since;
-            }
-            if hook_status == VibeStatus::Running
-                && let Some(quiet) = live.quiet_since()
-            {
-                return quiet;
-            }
+        if let Some(since) = live.since(status) {
+            return since;
         }
         let mut observed = self
             .observed
@@ -1843,6 +1854,9 @@ mod tests {
             dead_status,
             activity: Some(1000),
             preparing: false,
+            started: Some(800),
+            dead_since: dead.then_some(950),
+            process: None,
         }
     }
 
@@ -1914,6 +1928,42 @@ mod tests {
             ..stuck
         };
         assert_eq!(building.status(), VibeStatus::Starting);
+    }
+
+    #[test]
+    fn status_ages_come_from_hooks_and_tmux() {
+        let alive = pane(false, None);
+        let dead = pane(true, Some(1));
+        let live = |main, hook, runs_claude| Live {
+            main,
+            shell: None,
+            hook,
+            home: None,
+            runs_claude,
+            now: 1005,
+        };
+        let since = |live: &Live<'_>| live.since(live.status());
+
+        // Shell and command vibes: from the pane, never from the daemon.
+        assert_eq!(since(&live(Some(&alive), None, false)), Some(800));
+        assert_eq!(since(&live(Some(&dead), None, false)), Some(950));
+        assert_eq!(since(&live(None, None, false)), None);
+        let older = Pane {
+            started: None,
+            ..alive.clone()
+        };
+        assert_eq!(since(&live(Some(&older), None, false)), None);
+
+        // claude: from the hook while it agrees with tmux.
+        let working = Some((VibeStatus::Running, 900));
+        assert_eq!(since(&live(Some(&alive), working, true)), Some(900));
+        assert_eq!(since(&live(Some(&dead), working, true)), Some(950));
+        assert_eq!(since(&live(Some(&alive), None, true)), Some(800));
+        let quiet = Live {
+            now: 1000 + QUIET_AFTER.as_secs(),
+            ..live(Some(&alive), working, true)
+        };
+        assert_eq!(since(&quiet), Some(1000));
     }
 
     #[test]
