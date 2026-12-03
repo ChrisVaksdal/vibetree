@@ -128,7 +128,7 @@ Libraries: `ratatui` + `crossterm` (TUI), `tokio` (async), `serde` + `toml` (con
 - Every vibe session gets `prefix t` (back to the UI session), `prefix T` (the tree as a popup) and a needs-input badge in its status line, which the daemon publishes as the global option `@vibetree_badge_<vibetree>`. The keys are server-wide bindings that read session options, so they do nothing outside vibe sessions.
 - The tmux status bar of the UI session is the bottom bar (windows: vibes, editor, notes).
 
-#### Attaching: two candidates, both prototyped in M3
+#### Attaching: two candidates, prototyped in M3
 
 **A. swap-pane.** The vibe's pane is swapped into the left slot of the UI window, and the previous one is swapped back.
 
@@ -153,23 +153,19 @@ B's main con is mitigated by:
 - a status line in every vibe session showing a needs-input count and the next vibe (`n` in the UI jumps there), and
 - the tree as a `tmux display-popup` overlay on a hotkey, usable from any session.
 
-#### M3 result
+#### Decision: swap (M3)
 
-Both are built; `a` in the UI switches between them. Swap is the default inside tmux, because it is what the Figma shows.
+Both were built and tried. **Swap won, because the tree stays visible while working in a vibe**, which is the point of the layout. The switch-mode toggle is gone. Switching remains only where swapping is impossible: Enter in the `prefix T` popup, and `vibetree ui` outside VibeTree's tmux server.
 
 What building swap showed:
 
 - Recovery is solved rather than avoided. The vibe id moved from a session option to a pane option (see the bullets above), so a borrowed pane is never taken for dead and `start = "always"` never restarts it. The UI returns the pane when it quits, finds its slot again after a crash, and makes a new slot if the vibe is stopped from elsewhere while shown.
-- New con: tmux tracks activity per window, so a `claude` pane inside the UI window takes the UI window's activity. The UI redraws every second, so the quiet fallback (3.3: interrupted with Esc, shown as idle after 15 s) cannot fire for the vibe on display. Hook statuses are unaffected. A content-hash check in the daemon would fix it if it matters.
+- Known gap: tmux tracks activity per window, so a `claude` pane inside the UI window takes the UI window's activity. The UI redraws every second, so the quiet fallback (3.3: interrupted with Esc, shown as idle after 15 s) cannot fire for the vibe on display. Hook statuses are unaffected. A content-hash check in the daemon would fix it if it matters.
 - Resize churn is real but brief: Claude redraws once on each swap.
 
-Moving between the tree and a vibe was the hardest part to understand in first use, so both modes now follow one rule: `Enter` goes into a vibe, `prefix t` comes back to the tree (in swap mode it focuses the tree pane, in switch mode it switches session and focuses the tree). Where keys go is always shown: the tree's header line and a dimmed tree when it lacks focus (the UI polls tmux's `pane_active`; terminal focus events would also fire when the whole terminal loses focus), a `KEYS GO HERE` pane title in the UI window, and a `prefix t: tree` hint in vibe sessions' status lines.
+Moving between the tree and a vibe was the hardest part to understand in first use. The rule now: `Enter` goes into a vibe; `Ctrl+Shift+Left` and `Ctrl+Shift+Right` move between the vibe (left) and the tree (right); `prefix t` also comes back to the tree. Where keys go is always shown: the tree's header line and a dimmed tree when it lacks focus (the UI polls tmux's `pane_active`; terminal focus events would also fire when the whole terminal loses focus), a `KEYS GO HERE` pane title in the UI window, and a `prefix t: tree` hint in vibe sessions' status lines.
 
-First use also showed that VibeTree is often started inside the user's own tmux, with the same prefix, so the outer tmux takes `prefix t`. Hence `Ctrl+Left`/`Ctrl+Right`: root-table keys that move between the two columns of the UI window and pass through (`send-keys`) everywhere else.
-
-What building switch showed: it needed no recovery code at all, and the popup plus badge make the hidden tree less of a problem than expected.
-
-Not decided yet. Both need a week of real use; the choice goes here with the reason.
+Why `Ctrl+Shift+arrows`: they need no prefix, so they work even when VibeTree's tmux runs inside the user's own tmux with the same prefix (where the outer tmux takes `prefix t`). They are root-table bindings that act only in the UI window, where there is a column to move to, and pass through (`send-keys`) everywhere else. Plain `Ctrl+arrows` were tried first and dropped: Claude's prompt and the shell use them to jump by word. kitty uses `Ctrl+Shift+arrows` for tabs by default; the desktop launcher (README) unmaps them for the VibeTree window.
 
 ### 3.3 Status
 
@@ -461,7 +457,7 @@ Global user config (`~/.config/vibetree/config.toml`): keybindings, theme, known
 
 Layout (from the Figma):
 
-- **Left**: the focused terminal (attach mode A, see 3.2). With mode B the tree takes the left side and a preview of the selected vibe the right.
+- **Left**: the open vibe, swapped in from its own session (3.2). In the popup the tree takes the left side and a preview of the selected vibe the right.
 - **Middle**: the tree. Each vibe shows name, runner, status, repo and branch, environment (host or container) and a summary line. Dormant declared vibes are dimmed. Vibes with a worktree show the cleanup tag (`stopped`, `merged`, `dirty`) clearly. Vibes that need input sort to the top of their level, and their groups and the bottom bar show a badge.
 - **Right rail**: widgets that follow the selection:
   - `selected_vibe`: summary, checklist, what it blocks and what blocks it.
@@ -485,7 +481,7 @@ Keyboard first, mouse optional:
 | `e` | Open a shell in the selected vibe's container | v1 |
 | `x` | Stop the selected vibe | M3 |
 | `X` | Remove a spawned vibe and its worktree (asks first; `F` forces past unsaved work) | M3 |
-| `a` | Switch attach mode (prototype only) | M3 |
+| `Ctrl+Shift+Left` / `Right` | Into the open vibe / back to the tree (tmux keys, no prefix) | M3 |
 | `A` | Add a repo | later |
 
 `p` changed meaning while building: with swap mode the left pane only changes on Enter, so "pin the left pane" had nothing to do. Pinning a vibe as a live widget is the useful version.
@@ -499,7 +495,7 @@ No clock widget. The terminal already shows the time.
 - [x] M0. Cargo workspace, core types (names, vibe ids, runners, statuses), config loading and validation of repos and the vibe tree (`vibetree config check`).
 - [x] M1. Daemon: socket, state store, declared vibes from config, `spawn` and `adopt` from templates, the `claude`, `shell` and `command` runners in tmux, companion shells, git worktrees (relative paths, inside the repo), recovery after restart, `start = "always"` supervision, config reload, `vibetree init` and `vibetree repo add`. Container environments are resolved but not used yet: everything runs on the host until v1.
 - [x] M2. `vibetree hook`: hook-driven statuses for `claude` vibes, with the time each status began; process status for other runners; `ls` with group summaries and colors.
-- [x] M3. TUI: tree, capture-pane previews, pin, needs-input badges, worktree tags and manual removal. Both attach modes prototyped (swap-pane, and switch-client plus popup tree). The pick waits for real use (open question 2).
+- [x] M3. TUI: tree, capture-pane previews, pin, needs-input badges, worktree tags and manual removal. Both attach modes prototyped; swap chosen (3.2).
 - [ ] M4. MCP server (3.5) and a stem orchestrator.
 
 ### v1
@@ -518,7 +514,7 @@ No clock widget. The terminal already shows the time.
 ## 7. Open questions
 
 1. Orchestration hierarchy: is the orchestrator the stem's runner, or a vibe beside the router? How far down can vibes orchestrate? Decided together with 3.6.
-2. Attach mode: swap-pane or switch-client. Both are built (3.2, M3 result); decide after real use.
+2. Decided: swap-pane (3.2).
 3. Declared vibes in a repo's main checkout share it with you. Fine for read-mostly roles such as experts. Roles that write should set `worktree = true`.
 4. Container user and UID: devcontainers often run as `vscode` (UID 1000). If your host UID differs, files in the shared `~/.claude` and in worktrees get the wrong owner. Check `updateRemoteUserUID` on your devcontainers.
 5. Devcontainers whose `postCreateCommand` already installs or configures Claude Code: VibeTree must not fight that setup.

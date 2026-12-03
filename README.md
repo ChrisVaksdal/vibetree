@@ -51,15 +51,29 @@ Vibe paths look like `experts/web-expert`; `/` is the stem. The daemon starts on
 | `S` / `x` | Start / stop |
 | `X` | Remove a spawned vibe and its worktree (asks first) |
 | `p` | Pin: keep a live preview of the vibe in the side column |
-| `a` | Switch attach mode |
+| `Ctrl+Shift+Left` / `Right` | Into the open vibe / back to the tree |
 | `Ctrl-L` | Redraw the whole screen |
 | `q` | Quit (vibes keep running) |
 
-Two attach modes, both prototypes (see DESIGN.md 3.2):
+`Enter` opens a vibe on the left, next to the tree, and your keys go to it. `Ctrl+Shift+Right` brings them back to the tree, `Ctrl+Shift+Left` goes into the open vibe again. These need no prefix and do nothing outside the UI window, so `Ctrl+arrows` keep jumping by word in Claude and the shell. The UI always says where your keys go: the tree's header line, a yellow `KEYS GO HERE` on the focused pane's title, and a dimmed tree when it does not have them.
 
-- **swap** (default inside tmux): the vibe's pane moves into a slot left of the tree. Switch panes with your usual tmux keys.
-- **switch**: the terminal switches to the vibe's own session. `vibetree ui --attach switch` starts in it.
+From a vibe's own session, `prefix t` goes to the UI and `prefix T` opens the tree as a popup; the status line shows how many vibes need input. On VibeTree's server these replace tmux's defaults for those keys (clock mode and pane title). If you run VibeTree inside your own tmux with the same prefix, the outer tmux takes them; run it in its own terminal instead (see below).
 
-One rule in both modes: **`Enter` goes into a vibe, `prefix t` comes back to the tree.** In swap mode, `Ctrl+Left` and `Ctrl+Right` also move between the vibe and the tree without a prefix, which matters when VibeTree's tmux runs inside your own tmux with the same prefix (the outer one takes `prefix t`). They pass through everywhere else, so word jumps keep working, except `Ctrl+Right` inside a vibe shown in the UI. The UI always says where your keys go: the tree's header line, a yellow `KEYS GO HERE` on the focused pane's title in the UI window, and a dimmed tree when it does not have the keys. Vibe sessions show `prefix t: tree` in their status line. `prefix T` opens the tree as a popup from any vibe session. The status line shows how many vibes need input. On VibeTree's server these replace tmux's defaults for those keys (clock mode and pane title).
+### Desktop launcher (kitty)
+
+`~/.local/share/applications/vibetree.desktop` opens the UI in its own kitty window. kitty uses `Ctrl+Shift+Left/Right` for tabs, so the launcher unmaps them for that window only:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=VibeTree
+Comment=Claude Code agents in a tree
+Exec=kitty --class vibetree --title VibeTree --directory /path/to/vibetree-root -o "map ctrl+shift+left" -o "map ctrl+shift+right" /home/you/.local/bin/vibetree
+Icon=utilities-terminal
+Terminal=false
+Categories=Development;
+```
+
+Closing the window leaves the UI session and every vibe running; the next launch picks them up.
 
 For isolated experiments, set `VIBETREE_RUNTIME_DIR`, `VIBETREE_STATE_DIR` and `VIBETREE_TMUX_SOCKET`.
