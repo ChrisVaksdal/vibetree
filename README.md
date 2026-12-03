@@ -12,11 +12,23 @@ v0 is complete: config, daemon, CLI, hook-driven statuses, the TUI and orchestra
 
 Containers need the `devcontainer` CLI (`npm install -g @devcontainers/cli`), and the devcontainer must mount `~/.claude`. Set `environment = "host"` on a repository to keep its vibes on the host.
 
-## Build
+## Build and install
 
 ```sh
-cargo build --release   # target/release/vibetree and vibetreed; keep them in the same directory
+cargo build             # development build in target/
 cargo test              # needs tmux and git
+scripts/deploy          # from main: build, test, install as the current release, restart daemons
+scripts/rollback        # back to the previous release
+```
+
+Releases live in `~/.local/lib/vibetree`, with `vibetree` and `vibetreed` linked from `~/.local/bin` (DESIGN.md 3.10). Working on VibeTree: see CLAUDE.md.
+
+## Feedback
+
+```sh
+vibetree feedback -k bug "what happened"   # kinds: bug, friction (default), idea
+vibetree feedback --list
+vibetree feedback --resolve <id> "issue #3"
 ```
 
 ## Use

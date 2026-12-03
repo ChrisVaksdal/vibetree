@@ -404,6 +404,27 @@ Shared containers are never removed by VibeTree. A vibe's own container (`isolat
 - Attaching to a remote vibe runs `ssh -t <host> tmux attach -t <session>`. The companion shell comes along, because it lives in the same remote session.
 - Later (federation): a local daemon mounts a remote daemon's subtree into its own tree, so one vibetree can have vibes on several hosts. Host-qualified vibe ids keep this possible.
 
+### 3.10 Operating VibeTree, and developing it with itself
+
+VibeTree is developed inside a vibetree, so the tool in use and the code being changed are kept apart.
+
+**Releases.** `scripts/deploy` builds and tests `main` and installs it under `~/.local/lib/vibetree`:
+
+```
+releases/<commit>/vibetree, vibetreed, RELEASE   RELEASE: commit, date, subject
+current  -> releases/<commit>
+previous    the release before current
+~/.local/bin/vibetree, vibetreed -> ~/.local/lib/vibetree/current/...
+```
+
+It flips `current` and restarts every running daemon (`vibetree daemon restart --all`). It never restarts the tmux server, the one restart that ends sessions. `scripts/rollback` makes `previous` current. Agents build in their worktrees, which have their own `target/`, so nothing they build is live until the operator deploys.
+
+**Versions side by side.** Hooks run `<install>/current/vibetree`, so they use a new release at once, also in sessions started before it. Daemons use it after their restart; the TUI and the MCP servers of running orchestrators only after they restart. Hence: protocol and state changes only add fields with defaults, and a breaking change bumps `PROTOCOL_VERSION` (see CLAUDE.md).
+
+**The git guard.** The operator pushes, pulls and fetches; agents work locally. `vibetree hook` refuses `git push`, `pull`, `fetch` and `remote update` in every vibe, as a `PreToolUse` decision with the reason. `vibetree guard` does the same for any session that registers it (VibeTree's own `.claude/settings.json`). It splits the command the way a shell does, so `git -C repo push` is caught and a commit message that mentions "push" is not; Claude Code's permission patterns cannot tell those apart. It is a guardrail: a script can still push.
+
+**Feedback.** Bugs, friction and ideas about VibeTree go to `~/.local/state/vibetree/feedback.jsonl`, one JSON record per line, only appended to. `vibetree feedback` reports, lists and resolves (a resolution is a record naming the report); orchestrators use the `report_feedback` MCP tool, which the daemon writes for them, also from inside containers. Reports carry the reporter, the release, the vibetree and the folder. The operator triages open reports into GitHub issues.
+
 ## 4. Configuration
 
 One `vibetree.toml` per vibetree (can be checked into a meta repository). Vibes are a flat list: each names its `parent` by path, and a parent must be declared before its children. That keeps deep trees readable in TOML.
@@ -546,6 +567,7 @@ No clock widget. The terminal already shows the time.
 
 ### v1
 
+- [x] Developing VibeTree with itself (3.10): releases with deploy and rollback, the git guard, the feedback ledger.
 - [x] Containers: environment resolution, the devcontainer CLI, one container per repository, `isolate`, shared caches, devices for image environments, shared `~/.claude` with the bridge and the path map, companion shells in the container.
 - [ ] Containers, rest: compose environments, the container shell on demand (`e`), `vibetree container ls` and removal from the TUI.
 - [ ] Event-driven Haiku summaries.
