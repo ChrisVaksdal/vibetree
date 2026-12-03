@@ -9,7 +9,8 @@
 //! - session option `@vibetree_session_id`: the vibe whose home the session
 //!   is, so a pane swapped elsewhere still knows where it belongs
 //! - pane option `@vibetree_started`: when the pane's runner started, in
-//!   seconds since the Unix epoch. tmux keeps it across daemon restarts,
+//!   seconds since the Unix epoch. `vibetree container-exec` moves it to
+//!   when the container was ready. tmux keeps it across daemon restarts,
 //!   and tmux has no start time of its own for a pane.
 //!
 //! Sessions made before pane ids existed carry `@vibetree_id` as a session
@@ -25,7 +26,7 @@ use tokio::process::Command;
 
 pub const ROLE_MAIN: &str = "main";
 pub const ROLE_SHELL: &str = "shell";
-/// When the pane's runner started; see the module documentation.
+/// Also set by `vibetree container-exec`, which spells it out.
 const STARTED_OPTION: &str = "@vibetree_started";
 
 /// Environment variables that must not leak from the daemon's own

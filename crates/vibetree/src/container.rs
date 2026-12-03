@@ -47,7 +47,9 @@ pub fn run(plan: &str, command: Vec<String>) -> Result<ExitCode> {
 
 /// Tells the daemon, through a pane option, that this pane is still
 /// preparing its container: a quiet build is then `starting`, not a vibe
-/// waiting for an answer.
+/// waiting for an answer. When preparation ends, the pane's start time
+/// (`@vibetree_started`) moves to now, the moment the runner begins, in
+/// the same tmux command so the daemon never sees one without the other.
 fn mark_preparing(preparing: bool) {
     let (Ok(socket), Ok(pane)) = (
         std::env::var("VIBETREE_TMUX_SOCKET"),
@@ -60,6 +62,11 @@ fn mark_preparing(preparing: bool) {
     if preparing {
         command.args(["@vibetree_preparing", "1"]);
     } else {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        command.args(["@vibetree_started", &started.to_string()]);
+        command.args([";", "set-option", "-p", "-t", &pane]);
         command.args(["-u", "@vibetree_preparing"]);
     }
     let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
