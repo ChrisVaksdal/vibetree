@@ -1462,7 +1462,8 @@ pub fn status_for_event(event: &HookEvent) -> Option<VibeStatus> {
 }
 
 /// `vibetree` next to this executable, else from `PATH`.
-/// `VIBETREE_EXECUTABLE` overrides it.
+/// `VIBETREE_EXECUTABLE` overrides it. In an installed release, the stable
+/// `current` path (see [`stable_path`]).
 fn vibetree_executable() -> PathBuf {
     if let Some(executable) = std::env::var_os("VIBETREE_EXECUTABLE") {
         return PathBuf::from(executable);
@@ -1475,7 +1476,27 @@ fn vibetree_executable() -> PathBuf {
                 .map(|directory| directory.join("vibetree"))
         })
         .filter(|candidate| candidate.is_file())
+        .map(stable_path)
         .unwrap_or_else(|| PathBuf::from("vibetree"))
+}
+
+/// `<root>/current/<name>` for `<root>/releases/<commit>/<name>`, when that
+/// exists (`scripts/deploy`). Hooks and key bindings outlive a deploy, so
+/// they must name the release that is current, not the one that was.
+fn stable_path(executable: PathBuf) -> PathBuf {
+    let candidate = (|| {
+        let release = executable.parent()?;
+        let releases = release.parent()?;
+        if releases.file_name()? != "releases" {
+            return None;
+        }
+        let current = releases
+            .parent()?
+            .join("current")
+            .join(executable.file_name()?);
+        current.exists().then_some(current)
+    })();
+    candidate.unwrap_or(executable)
 }
 
 /// Server-wide key bindings. They read the session options set by
@@ -1677,6 +1698,25 @@ pub fn host_name() -> Name {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_releases_are_named_by_their_current_link() {
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("releases").join("abc123");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join("vibetree"), "").unwrap();
+        let executable = release.join("vibetree");
+        // No current link yet: the release itself.
+        assert_eq!(stable_path(executable.clone()), executable);
+        std::os::unix::fs::symlink("releases/abc123", root.path().join("current")).unwrap();
+        assert_eq!(
+            stable_path(executable),
+            root.path().join("current").join("vibetree")
+        );
+        // Outside an installation: unchanged.
+        let built = PathBuf::from("/src/vibetree/target/release/vibetree");
+        assert_eq!(stable_path(built.clone()), built);
+    }
 
     #[test]
     fn container_transcripts_map_to_the_host_claude_folder() {

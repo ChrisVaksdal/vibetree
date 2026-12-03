@@ -166,6 +166,13 @@ enum DaemonCommand {
     Stop,
     /// Show whether the daemon runs.
     Status,
+    /// Stop the daemon and start it again, on the installed version. Vibe
+    /// sessions keep running in tmux.
+    Restart {
+        /// Every running daemon, of every vibetree (after a deploy).
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -230,6 +237,9 @@ fn exit(result: Result<ExitCode>) -> ExitCode {
 }
 
 fn daemon(file: Option<&std::path::Path>, command: DaemonCommand) -> Result<()> {
+    if let DaemonCommand::Restart { all: true } = command {
+        return client::restart_all(&Locations::from_environment());
+    }
     let located = located::load(file)?;
     let locations = Locations::from_environment();
     let name = &located.config.vibetree.name;
@@ -250,6 +260,17 @@ fn daemon(file: Option<&std::path::Path>, command: DaemonCommand) -> Result<()> 
                 println!("daemon for {name} stopped; vibe sessions keep running in tmux");
             }
         },
+        DaemonCommand::Restart { .. } => {
+            let old = client::restart(&client, &locations, name, &located.path)?;
+            let info = client.connect_or_start(&locations, name, &located.path)?;
+            match old {
+                Some(old) => println!(
+                    "daemon for {name} restarted (process {} was {})",
+                    info.process_id, old.process_id
+                ),
+                None => println!("daemon for {name} started (process {})", info.process_id),
+            }
+        }
         DaemonCommand::Status => match client.ping() {
             None => println!("daemon for {name} is not running"),
             Some(info) => {

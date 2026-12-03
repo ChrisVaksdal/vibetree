@@ -103,6 +103,62 @@ fn check_same_config(info: DaemonInfo, config_path: &Path) -> Result<DaemonInfo>
     Ok(info)
 }
 
+/// Stops the daemon behind `client`, if one runs, and starts it again with
+/// `config_path`. Returns the daemon that was stopped.
+pub fn restart(
+    client: &Client,
+    locations: &Locations,
+    vibetree: &Name,
+    config_path: &Path,
+) -> Result<Option<DaemonInfo>> {
+    let old = client.ping();
+    if old.is_some() {
+        client.call(&Request::Shutdown)?;
+        let deadline = Instant::now() + START_TIMEOUT;
+        while client.ping().is_some() {
+            if Instant::now() > deadline {
+                bail!("the daemon for {vibetree} did not stop");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    client.connect_or_start(locations, vibetree, config_path)?;
+    Ok(old)
+}
+
+/// Restarts every daemon that answers on a socket in the runtime folder,
+/// each with the config it serves.
+pub fn restart_all(locations: &Locations) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(&locations.runtime) else {
+        println!("no daemons run");
+        return Ok(());
+    };
+    let mut restarted = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "sock") {
+            continue;
+        }
+        let client = Client::at(path);
+        let Some(info) = client.ping() else {
+            continue;
+        };
+        restart(&client, locations, &info.vibetree, &info.config)?;
+        let new = client
+            .ping()
+            .ok_or_else(|| anyhow!("the daemon for {} did not come back", info.vibetree))?;
+        println!(
+            "daemon for {} restarted (process {} was {})",
+            info.vibetree, new.process_id, info.process_id
+        );
+        restarted += 1;
+    }
+    if restarted == 0 {
+        println!("no daemons run");
+    }
+    Ok(())
+}
+
 /// `vibetreed` next to this executable, else from `PATH`.
 fn daemon_executable() -> PathBuf {
     std::env::current_exe()
@@ -129,6 +185,8 @@ pub fn start_daemon(locations: &Locations, vibetree: &Name, config_path: &Path) 
         .open(&log_path)
         .with_context(|| format!("cannot open {}", log_path.display()))?;
     Command::new(daemon_executable())
+        // Never keep a folder that may be deleted, such as a worktree.
+        .current_dir("/")
         .arg("--config")
         .arg(config_path)
         .stdin(Stdio::null())
