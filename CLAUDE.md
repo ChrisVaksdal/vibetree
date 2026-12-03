@@ -31,9 +31,12 @@ cargo fmt
 
 ## Git
 
-The operator pushes, pulls and fetches. Agents work locally.
+The operator pushes, pulls and fetches. Agents work locally. The stem orchestrator merges finished branches into `main`; the operator reviews when they want to and alone decides on deploys.
 
-- Commit, branch and edit freely. Split changes into logical commits.
+- One branch per task, off `main`. Commit, branch and edit freely. Split changes into logical commits.
+- Ready to hand off means: `git merge-tree --write-tree main HEAD` is clean, and fmt, clippy and the full tests pass on the merged result. The handoff names the files touched, any change to the protocol, `state.json` or `@vibetree_*` pane options, and what must restart after a deploy.
+- When `main` has moved and your branch no longer merges cleanly, run `git merge main` in your worktree, resolve, and run the checks again. Merge, do not rebase: a merge needs no approval and keeps the tested commits. Stay available until your branch is on `main`.
+- The stem merges with `git merge --no-ff`, and only after the same checks on the merged result, so each task is one merge commit that `git revert -m 1` undoes.
 - No Claude attribution in commits or pull requests (no `Co-Authored-By`, no "Generated with").
 - Amending a commit that has not been pushed is allowed: tell the operator each time, and remind them before they push.
 - Anything else that rewrites history (rebase, reset, squash, deleting a branch with unmerged commits, amending a pushed commit) needs the operator's approval or instruction.
@@ -45,7 +48,8 @@ Only from `main`, only when the operator asks. `scripts/deploy` builds and tests
 
 After a deploy, old and new versions run side by side: hooks use the new binary at once, daemons after their restart, and the TUI and running orchestrators' MCP servers until they restart. So:
 
-- Protocol (`vibetree-core/src/protocol.rs`) and `state.json` changes only add: new fields get `#[serde(default)]`, new requests are optional to understand.
+- Protocol (`vibetree-core/src/protocol.rs`), `state.json` and `@vibetree_*` tmux pane options only add: new fields get `#[serde(default)]`, new requests are optional to understand, and a reader falls back to the old behaviour when a pane option is missing. Pane options outlive daemons: later releases read them, and older ones after a rollback.
+- Changing what an existing field or option means, without changing its type, is allowed only when old readers stay correct; the commit says so.
 - A breaking protocol change bumps `PROTOCOL_VERSION` and says in its commit what must restart.
 - A change that needs the tmux server restarted (which ends every session) says so in its commit message, prominently.
 
