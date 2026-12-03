@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use vibetree_core::config::ShellLocation;
 use vibetree_core::protocol::Worktree;
-use vibetree_core::{Name, Runner, VibePath};
+use vibetree_core::{Name, Runner, VibePath, VibeStatus};
 
 pub const STATE_FILE_NAME: &str = "state.json";
 const STATE_VERSION: u32 = 1;
@@ -40,6 +40,15 @@ pub struct VibeRecord {
     pub claude_session: Option<String>,
     /// Stopped by the user: the supervisor leaves it alone.
     pub held: bool,
+    /// Latest Claude Code transcript, as reported by hooks.
+    #[serde(default)]
+    pub transcript: Option<PathBuf>,
+    /// Status from the latest Claude Code hook, and when it began. Cleared
+    /// when the runner starts again.
+    #[serde(default)]
+    pub hook_status: Option<VibeStatus>,
+    #[serde(default)]
+    pub hook_status_since: Option<u64>,
 }
 
 /// Everything needed to start a spawned vibe again after a restart.

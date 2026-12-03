@@ -64,6 +64,10 @@ command = "exit 7"
 name = "console"
 runner = "shell"
 repository = "web"
+
+[[vibe]]
+name = "agent"
+runner = "claude"
 "#;
 
 fn fixture(name: &str) -> Fixture {
@@ -143,7 +147,10 @@ async fn lists_declared_tree_in_order() {
         .iter()
         .map(|node| node.path.to_string())
         .collect();
-    assert_eq!(paths, ["", "work-force", "watchers", "failing", "console"]);
+    assert_eq!(
+        paths,
+        ["", "work-force", "watchers", "failing", "console", "agent"]
+    );
     let failing = find(&daemon, "failing").await;
     assert_eq!(failing.status, Some(VibeStatus::Dormant));
     assert_eq!(find(&daemon, "work-force").await.status, None);
@@ -307,5 +314,50 @@ async fn recovers_sessions_and_spawned_vibes_after_restart() {
         panes
             .iter()
             .any(|pane| pane.vibe_id == "testhost/test/work-force/task" && pane.role == "main")
+    );
+}
+
+#[tokio::test]
+async fn records_hook_events_for_claude_vibes() {
+    use vibetree_core::protocol::HookEvent;
+
+    let fixture = fixture("events");
+    let mut daemon = fixture.open();
+    let event = |vibe: &str, name: &str| HookEvent {
+        vibe: vibe.to_owned(),
+        event: name.to_owned(),
+        session_id: Some("session-2".into()),
+        transcript_path: Some("/transcripts/session-2.jsonl".into()),
+        ..HookEvent::default()
+    };
+
+    daemon
+        .event(event("testhost/test/agent", "PermissionRequest"))
+        .unwrap();
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture.locations.state.join("test/state.json")).unwrap(),
+    )
+    .unwrap();
+    let record = &state["vibes"]["agent"];
+    assert_eq!(record["hook_status"]["status"], "needs_input");
+    assert_eq!(record["claude_session"], "session-2");
+    assert_eq!(record["transcript"], "/transcripts/session-2.jsonl");
+
+    // tmux decides life: without a session the vibe is dormant.
+    assert_eq!(
+        find(&daemon, "agent").await.status,
+        Some(VibeStatus::Dormant)
+    );
+
+    assert!(daemon.event(event("otherhost/test/agent", "Stop")).is_err());
+    assert!(
+        daemon
+            .event(event("testhost/test/console", "Stop"))
+            .is_err()
+    );
+    assert!(
+        daemon
+            .event(event("testhost/test/missing", "Stop"))
+            .is_err()
     );
 }

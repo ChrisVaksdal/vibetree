@@ -1,5 +1,6 @@
 mod client;
 mod config_check;
+mod hook;
 mod located;
 mod setup;
 mod vibes;
@@ -86,6 +87,9 @@ enum Command {
     /// Control the daemon.
     #[command(subcommand)]
     Daemon(DaemonCommand),
+    /// Forward a Claude Code hook event to the daemon (run by Claude Code).
+    #[command(hide = true)]
+    Hook,
 }
 
 #[derive(Args)]
@@ -138,6 +142,10 @@ enum DaemonCommand {
 }
 
 fn main() -> ExitCode {
+    // Hooks must never fail or print to stdout, not even on bad arguments.
+    if std::env::args().nth(1).as_deref() == Some("hook") {
+        return hook::run();
+    }
     let arguments = Arguments::parse();
     let file = arguments.file.as_deref();
     let result = match arguments.command {
@@ -170,6 +178,7 @@ fn main() -> ExitCode {
         }
         Command::Config(ConfigCommand::Check) => return exit(config_check::run(file)),
         Command::Daemon(command) => daemon(file, command),
+        Command::Hook => return hook::run(),
     };
     exit(result.map(|()| ExitCode::SUCCESS))
 }

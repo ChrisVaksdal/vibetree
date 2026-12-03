@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -12,7 +13,7 @@ use vibetree_core::config::{
 };
 use vibetree_core::locations::Locations;
 use vibetree_core::protocol::{
-    AdoptRequest, DaemonInfo, Origin, PROTOCOL_VERSION, SpawnRequest, VibeNode, Worktree,
+    AdoptRequest, DaemonInfo, HookEvent, Origin, PROTOCOL_VERSION, SpawnRequest, VibeNode, Worktree,
 };
 use vibetree_core::{Name, Runner, VibeId, VibePath, VibeStatus, name};
 
@@ -43,6 +44,9 @@ pub struct Daemon {
     state_path: PathBuf,
     state: State,
     last_started: HashMap<VibePath, Instant>,
+    /// Last status seen per vibe and since when, for statuses that come from
+    /// tmux rather than hooks.
+    observed: Mutex<HashMap<VibePath, (VibeStatus, u64)>>,
 }
 
 /// The effective definition of a vibe, declared or spawned.
@@ -62,22 +66,35 @@ struct Spec {
     worktree: Option<Worktree>,
 }
 
-/// Live tmux facts about one vibe.
+/// Live facts about one vibe: its tmux panes, and the latest hook status.
 #[derive(Debug, Default)]
 struct Live<'a> {
     main: Option<&'a Pane>,
     shell: Option<&'a Pane>,
+    /// Latest hook status and since when (`claude` runners only).
+    hook: Option<(VibeStatus, u64)>,
+    runs_claude: bool,
 }
 
 impl Live<'_> {
+    /// tmux decides whether a runner exists and lives; hooks refine what a
+    /// living `claude` is doing.
     fn status(&self) -> VibeStatus {
         match self.main {
             None => VibeStatus::Dormant,
             Some(pane) if pane.dead => VibeStatus::Exited {
                 code: pane.dead_status,
             },
-            Some(_) => VibeStatus::Running,
+            Some(_) => match self.hook {
+                Some((status, _)) => status,
+                None if self.runs_claude => VibeStatus::Starting,
+                None => VibeStatus::Running,
+            },
         }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.main.is_some_and(|pane| !pane.dead)
     }
 
     fn session(&self) -> Option<&str> {
@@ -116,6 +133,7 @@ impl Daemon {
             state_path,
             state,
             last_started: HashMap::new(),
+            observed: Mutex::new(HashMap::new()),
         })
     }
 
@@ -294,7 +312,14 @@ impl Daemon {
 
     fn live<'a>(&self, panes: &'a [Pane], path: &VibePath) -> Live<'a> {
         let id = self.vibe_id(path);
-        let mut live = Live::default();
+        let record = self.state.vibes.get(path);
+        let mut live = Live {
+            hook: record.and_then(|record| record.hook_status.zip(record.hook_status_since)),
+            runs_claude: self
+                .spec(path)
+                .is_some_and(|spec| spec.runner == Some(Runner::Claude)),
+            ..Live::default()
+        };
         for pane in panes.iter().filter(|pane| pane.vibe_id == id) {
             match pane.role.as_str() {
                 ROLE_MAIN => live.main = Some(pane),
@@ -321,6 +346,10 @@ impl Daemon {
             directory: spec.runner.as_ref().and_then(|_| self.directory(spec).ok()),
             worktree: spec.worktree.clone(),
             status: spec.runner.as_ref().map(|_| live.status()),
+            status_since: spec
+                .runner
+                .as_ref()
+                .map(|_| self.status_since(&spec.path, live)),
             tmux_session: live.session().map(str::to_owned),
             always: spec.start == StartPolicy::Always,
         }
@@ -345,6 +374,7 @@ impl Daemon {
             directory: self.directory(spec).ok(),
             worktree: None,
             status: Some(status),
+            status_since: None,
             tmux_session: live.session().map(str::to_owned),
             always: false,
         }
@@ -395,6 +425,81 @@ impl Daemon {
         Ok(orphans)
     }
 
+    /// When the current status began: from the hook when the status comes
+    /// from one, otherwise from when the daemon first saw it.
+    fn status_since(&self, path: &VibePath, live: &Live<'_>) -> u64 {
+        let status = live.status();
+        if let Some((hook_status, since)) = live.hook
+            && hook_status == status
+        {
+            return since;
+        }
+        let mut observed = self
+            .observed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match observed.get(path) {
+            Some((seen, since)) if *seen == status => *since,
+            _ => {
+                let since = now();
+                observed.insert(path.clone(), (status, since));
+                since
+            }
+        }
+    }
+
+    // -- hook events -----------------------------------------------------------
+
+    /// Records a Claude Code hook event (DESIGN.md 3.3).
+    pub fn event(&mut self, event: HookEvent) -> Result<()> {
+        let id: VibeId = event
+            .vibe
+            .parse()
+            .map_err(|error| anyhow!("bad vibe id {:?}: {error}", event.vibe))?;
+        if id.host != self.host || id.vibetree != self.config.vibetree.name {
+            bail!("event for {id}, which this daemon does not serve");
+        }
+        let path = id.path;
+        if self.spec(&path).and_then(|spec| spec.runner) != Some(Runner::Claude) {
+            bail!(
+                "event for {}, which is not a claude vibe",
+                display_path(&path)
+            );
+        }
+
+        let record = self.state.record(&path);
+        let mut changed = false;
+        if let Some(status) = status_for_event(&event)
+            && record.hook_status != Some(status)
+        {
+            record.hook_status = Some(status);
+            record.hook_status_since = Some(now());
+            changed = true;
+            log(format!(
+                "{}: {status:?} after {}",
+                display_path(&path),
+                event.event
+            ));
+        }
+        // A new session id (after /clear, for example) is the one to resume.
+        if let Some(session) = event.session_id
+            && record.claude_session.as_ref() != Some(&session)
+        {
+            record.claude_session = Some(session);
+            changed = true;
+        }
+        if let Some(transcript) = event.transcript_path
+            && record.transcript.as_ref() != Some(&transcript)
+        {
+            record.transcript = Some(transcript);
+            changed = true;
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+
     // -- start and stop ------------------------------------------------------
 
     pub async fn start(&mut self, path: &VibePath) -> Result<VibeNode> {
@@ -408,7 +513,7 @@ impl Daemon {
 
         let panes = self.tmux.panes().await?;
         let live = self.live(&panes, path);
-        if live.status() == VibeStatus::Running {
+        if live.is_alive() {
             return Ok(self.node(&spec, &live));
         }
         if let Some(session) = live.session() {
@@ -465,7 +570,10 @@ impl Daemon {
             }
         }
 
-        self.state.record(path).held = false;
+        let record = self.state.record(path);
+        record.held = false;
+        record.hook_status = None;
+        record.hook_status_since = None;
         self.save()?;
         self.last_started.insert(path.clone(), Instant::now());
         log(format!("started {id} in tmux session {session}"));
@@ -539,6 +647,7 @@ impl Daemon {
                     command.extend(["--session-id".to_owned(), session]);
                 }
                 command.extend(["--name".to_owned(), display_name]);
+                command.extend(["--settings".to_owned(), hook_settings()]);
                 command.extend(spec.arguments.iter().cloned());
                 if !resumable && let Some(prompt) = &spec.prompt {
                     command.push(self.prompt_text(prompt)?);
@@ -755,6 +864,7 @@ impl Daemon {
                 worktree,
                 claude_session: None,
                 held: false,
+                ..VibeRecord::default()
             },
         );
         self.save()?;
@@ -842,6 +952,7 @@ impl Daemon {
                 }),
                 claude_session: None,
                 held: false,
+                ..VibeRecord::default()
             },
         );
         self.save()?;
@@ -935,7 +1046,7 @@ impl Daemon {
                 spec.runner.is_some()
                     && spec.start == StartPolicy::Always
                     && !self.state.vibes.get(path).is_some_and(|record| record.held)
-                    && self.live(&panes, path).status() != VibeStatus::Running
+                    && !self.live(&panes, path).is_alive()
                     && self
                         .last_started
                         .get(path)
@@ -950,6 +1061,83 @@ impl Daemon {
         }
         Ok(())
     }
+}
+
+/// The hook events VibeTree listens to.
+pub const HOOK_EVENTS: [&str; 11] = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PermissionRequest",
+    "PermissionDenied",
+    "Elicitation",
+    "Notification",
+    "Stop",
+    "StopFailure",
+];
+
+/// What a hook event says about a `claude` runner. `None`: no change.
+pub fn status_for_event(event: &HookEvent) -> Option<VibeStatus> {
+    match event.event.as_str() {
+        "SessionStart" | "Stop" | "StopFailure" => Some(VibeStatus::Idle),
+        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
+        | "PermissionDenied" => Some(VibeStatus::Running),
+        // Fires when the permission prompt is shown, about six seconds before
+        // the matching `permission_prompt` notification.
+        "PermissionRequest" | "Elicitation" => Some(VibeStatus::NeedsInput),
+        "Notification" => match event.notification_type.as_deref() {
+            Some(
+                "permission_prompt"
+                | "elicitation_dialog"
+                | "elicitation_url_dialog"
+                | "agent_needs_input",
+            ) => Some(VibeStatus::NeedsInput),
+            // Sent 60 seconds after a turn ends; the vibe is already idle.
+            Some("idle_prompt") => Some(VibeStatus::Idle),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `vibetree` next to this executable, else from `PATH`.
+/// `VIBETREE_EXECUTABLE` overrides it.
+fn vibetree_executable() -> PathBuf {
+    if let Some(executable) = std::env::var_os("VIBETREE_EXECUTABLE") {
+        return PathBuf::from(executable);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|executable| {
+            executable
+                .parent()
+                .map(|directory| directory.join("vibetree"))
+        })
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("vibetree"))
+}
+
+/// Single-quotes a string for `sh -c`.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// `--settings` JSON that sends every relevant hook to `vibetree hook`.
+/// Passed per session, so the user's own settings stay untouched; Claude
+/// Code adds these hooks to the user's own.
+pub fn hook_settings() -> String {
+    let command = format!(
+        "{} hook",
+        shell_quote(&vibetree_executable().to_string_lossy())
+    );
+    let handlers = serde_json::json!([{ "hooks": [{ "type": "command", "command": command }] }]);
+    let hooks: serde_json::Map<String, serde_json::Value> = HOOK_EVENTS
+        .iter()
+        .map(|event| ((*event).to_owned(), handlers.clone()))
+        .collect();
+    serde_json::json!({ "hooks": hooks }).to_string()
 }
 
 fn read_config(path: &Path) -> Result<(Config, Option<SystemTime>)> {
@@ -981,4 +1169,110 @@ pub fn host_name() -> Name {
             name::sanitize(&first_label)
         })
         .unwrap_or_else(|| Name::new("localhost").expect("valid name"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(name: &str, notification_type: Option<&str>) -> HookEvent {
+        HookEvent {
+            event: name.to_owned(),
+            notification_type: notification_type.map(str::to_owned),
+            ..HookEvent::default()
+        }
+    }
+
+    #[test]
+    fn maps_hook_events_to_statuses() {
+        assert_eq!(
+            status_for_event(&event("SessionStart", None)),
+            Some(VibeStatus::Idle)
+        );
+        assert_eq!(
+            status_for_event(&event("UserPromptSubmit", None)),
+            Some(VibeStatus::Running)
+        );
+        assert_eq!(
+            status_for_event(&event("PermissionRequest", None)),
+            Some(VibeStatus::NeedsInput)
+        );
+        assert_eq!(
+            status_for_event(&event("PostToolUse", None)),
+            Some(VibeStatus::Running)
+        );
+        assert_eq!(
+            status_for_event(&event("Stop", None)),
+            Some(VibeStatus::Idle)
+        );
+        assert_eq!(
+            status_for_event(&event("Notification", Some("permission_prompt"))),
+            Some(VibeStatus::NeedsInput)
+        );
+        assert_eq!(
+            status_for_event(&event("Notification", Some("idle_prompt"))),
+            Some(VibeStatus::Idle)
+        );
+        assert_eq!(
+            status_for_event(&event("Notification", Some("auth_success"))),
+            None
+        );
+        assert_eq!(status_for_event(&event("SubagentStop", None)), None);
+    }
+
+    fn pane(dead: bool, dead_status: Option<i32>) -> Pane {
+        Pane {
+            session: "s".into(),
+            vibe_id: "h/t/a".into(),
+            role: ROLE_MAIN.into(),
+            pane_id: "%1".into(),
+            dead,
+            dead_status,
+        }
+    }
+
+    #[test]
+    fn tmux_decides_life_and_hooks_refine_it() {
+        let alive = pane(false, None);
+        let dead = pane(true, Some(1));
+        let live = |main, hook, runs_claude| Live {
+            main,
+            shell: None,
+            hook,
+            runs_claude,
+        };
+        let waiting = Some((VibeStatus::NeedsInput, 5));
+
+        assert_eq!(live(None, waiting, true).status(), VibeStatus::Dormant);
+        assert_eq!(
+            live(Some(&dead), waiting, true).status(),
+            VibeStatus::Exited { code: Some(1) }
+        );
+        assert_eq!(
+            live(Some(&alive), waiting, true).status(),
+            VibeStatus::NeedsInput
+        );
+        assert_eq!(
+            live(Some(&alive), None, true).status(),
+            VibeStatus::Starting
+        );
+        assert_eq!(
+            live(Some(&alive), None, false).status(),
+            VibeStatus::Running
+        );
+        assert!(live(Some(&alive), waiting, true).is_alive());
+        assert!(!live(Some(&dead), None, true).is_alive());
+    }
+
+    #[test]
+    fn hook_settings_register_every_event_quietly() {
+        let settings: serde_json::Value = serde_json::from_str(&hook_settings()).unwrap();
+        for event in HOOK_EVENTS {
+            let command = settings["hooks"][event][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
+            assert!(command.ends_with("' hook"), "{command}");
+        }
+        assert_eq!(shell_quote("/it's/here"), r"'/it'\''s/here'");
+    }
 }

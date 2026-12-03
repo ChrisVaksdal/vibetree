@@ -33,6 +33,24 @@ pub enum Request {
         force: bool,
     },
     Shutdown,
+    /// A Claude Code hook fired in a vibe (sent by `vibetree hook`).
+    Event(HookEvent),
+}
+
+/// The parts of a Claude Code hook payload the daemon uses. The hook
+/// command extracts them, so large payloads (tool inputs) never travel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookEvent {
+    /// Full vibe id, from `VIBETREE_VIBE_ID`.
+    pub vibe: String,
+    /// `hook_event_name`, such as `Stop` or `Notification`.
+    pub event: String,
+    pub session_id: Option<String>,
+    pub transcript_path: Option<PathBuf>,
+    /// `Notification` only, such as `permission_prompt` or `idle_prompt`.
+    pub notification_type: Option<String>,
+    /// `Notification` only.
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +126,8 @@ pub struct VibeNode {
     pub worktree: Option<Worktree>,
     /// `None` for groups.
     pub status: Option<VibeStatus>,
+    /// When the status last changed, in seconds since the Unix epoch.
+    pub status_since: Option<u64>,
     /// The tmux session, when one exists.
     pub tmux_session: Option<String>,
     /// Whether the daemon keeps this vibe running.
@@ -158,6 +178,7 @@ mod tests {
             directory: None,
             worktree: None,
             status: Some(VibeStatus::Exited { code: Some(1) }),
+            status_since: Some(1_800_000_000),
             tmux_session: None,
             always: true,
         });
