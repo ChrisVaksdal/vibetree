@@ -1,6 +1,7 @@
 mod client;
 mod config_check;
 mod container;
+mod guard;
 mod hook;
 mod located;
 mod mcp;
@@ -104,6 +105,9 @@ enum Command {
     /// The MCP server of an orchestrating vibe (run by Claude Code).
     #[command(hide = true)]
     Mcp,
+    /// Refuse git push, pull and fetch (a Claude Code PreToolUse hook).
+    #[command(hide = true)]
+    Guard,
     /// Run a command in a vibe's container (run in the vibe's tmux pane).
     #[command(hide = true, name = "container-exec")]
     ContainerExec {
@@ -212,6 +216,7 @@ fn main() -> ExitCode {
         Command::Daemon(command) => daemon(file, command),
         Command::Hook => return hook::run(),
         Command::Mcp => return mcp::run(),
+        Command::Guard => return guard::run(),
         Command::ContainerExec { plan, command } => return exit(container::run(&plan, command)),
     };
     exit(result.map(|()| ExitCode::SUCCESS))

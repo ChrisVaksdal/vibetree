@@ -2,6 +2,8 @@
 //!
 //! Rules (DESIGN.md 3.3), from Claude Code's hook semantics:
 //! - Print nothing on stdout: on some events it is added to Claude's context.
+//!   The one exception is the git guard's decision on `PreToolUse`
+//!   (see [`crate::guard`]).
 //! - Always exit 0: exit 2 would block a tool call, a prompt, or (on `Stop`)
 //!   keep the session running.
 //! - Never wait long: the agent is blocked while the hook runs.
@@ -20,27 +22,32 @@ const TIMEOUT: Duration = Duration::from_millis(1500);
 const MAXIMUM_INPUT: u64 = 4 * 1024 * 1024;
 
 pub fn run() -> ExitCode {
-    if let Err(error) = forward() {
+    let mut input = String::new();
+    if let Err(error) = std::io::stdin()
+        .take(MAXIMUM_INPUT)
+        .read_to_string(&mut input)
+    {
+        eprintln!("vibetree hook: {error}");
+        return ExitCode::SUCCESS;
+    }
+    if let Some(decision) = crate::guard::decision_for(&input) {
+        println!("{decision}");
+    }
+    if let Err(error) = forward(&input) {
         // stderr of a hook that exits 0 is not shown to Claude.
         eprintln!("vibetree hook: {error}");
     }
     ExitCode::SUCCESS
 }
 
-fn forward() -> Result<(), String> {
+fn forward(input: &str) -> Result<(), String> {
     let (Some(vibe), Some(socket)) = (
         std::env::var("VIBETREE_VIBE_ID").ok(),
         std::env::var_os("VIBETREE_SOCKET").map(PathBuf::from),
     ) else {
         return Ok(()); // not inside a vibe
     };
-
-    let mut input = String::new();
-    std::io::stdin()
-        .take(MAXIMUM_INPUT)
-        .read_to_string(&mut input)
-        .map_err(|error| error.to_string())?;
-    let event = parse(&vibe, &input)?;
+    let event = parse(&vibe, input)?;
 
     let mut stream = UnixStream::connect(&socket).map_err(|error| error.to_string())?;
     stream.set_read_timeout(Some(TIMEOUT)).ok();
