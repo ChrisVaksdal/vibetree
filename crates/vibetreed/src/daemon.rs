@@ -57,6 +57,8 @@ pub struct Daemon {
     observed: Mutex<HashMap<VibePath, (VibeStatus, u64)>>,
     worktree_tags: Mutex<HashMap<VibePath, (WorktreeTag, Instant)>>,
     published_badge: Option<String>,
+    /// Whether panes from older versions have been tagged (once per run).
+    panes_tagged: bool,
 }
 
 /// The effective definition of a vibe, declared or spawned.
@@ -162,6 +164,7 @@ impl Daemon {
             observed: Mutex::new(HashMap::new()),
             worktree_tags: Mutex::new(HashMap::new()),
             published_badge: None,
+            panes_tagged: false,
         })
     }
 
@@ -557,6 +560,20 @@ impl Daemon {
         }
     }
 
+    /// Sessions made before vibe ids were pane options carry the id only on
+    /// the session. Copies it onto their panes and marks the session as
+    /// the vibe's home, so the UI can borrow those panes safely.
+    async fn tag_older_panes(&self) -> Result<()> {
+        for pane in self.tmux.panes().await? {
+            if pane.vibe_id.is_empty() || pane.role.is_empty() || !pane.session_vibe_id.is_empty() {
+                continue;
+            }
+            self.tmux.tag_older_pane(&pane).await?;
+            log(format!("tagged pane {} of {}", pane.pane_id, pane.vibe_id));
+        }
+        Ok(())
+    }
+
     /// The status-line badge: how many vibes need input, and the first one.
     fn badge(nodes: &[VibeNode]) -> String {
         let waiting: Vec<&VibeNode> = nodes
@@ -624,6 +641,10 @@ impl Daemon {
 
     /// Supervision plus the needs-input badge.
     pub async fn tick(&mut self) -> Result<()> {
+        if !self.panes_tagged {
+            self.tag_older_panes().await?;
+            self.panes_tagged = true;
+        }
         self.supervise().await?;
         self.publish_badge().await
     }

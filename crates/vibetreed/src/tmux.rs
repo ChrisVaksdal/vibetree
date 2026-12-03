@@ -253,6 +253,27 @@ impl Tmux {
         .map(drop)
     }
 
+    /// Gives a pane from an older version its pane-level vibe id, and its
+    /// session the home mark. Its session still holds the id at this point.
+    pub async fn tag_older_pane(&self, pane: &Pane) -> Result<()> {
+        self.run([
+            "set-option",
+            "-p",
+            "-t",
+            &pane.pane_id,
+            "@vibetree_id",
+            &pane.vibe_id,
+            ";",
+            "set-option",
+            "-t",
+            &pane.pane_id,
+            "@vibetree_session_id",
+            &pane.vibe_id,
+        ])
+        .await
+        .map(drop)
+    }
+
     /// Kills one pane; a pane that is already gone is not an error.
     pub async fn kill_pane(&self, pane_id: &str) -> Result<()> {
         match self.run(["kill-pane", "-t", pane_id]).await {

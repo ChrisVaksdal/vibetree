@@ -462,3 +462,55 @@ async fn tags_a_stopped_worktree_merged_only_after_new_work_lands() {
         Some(vibetree_core::WorktreeTag::Dirty)
     );
 }
+
+#[tokio::test]
+async fn tags_sessions_from_older_versions_before_the_ui_borrows_them() {
+    let fixture = fixture("older");
+    let mut daemon = fixture.open();
+    // A session as older versions made it: the vibe id on the session only.
+    let pane = tmux(
+        &fixture,
+        &[
+            "new-session",
+            "-d",
+            "-s",
+            "vt-test-console",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "sleep 600",
+        ],
+    );
+    let id = "testhost/test/console";
+    tmux(&fixture, &["set-option", "-t", &pane, "@vibetree_id", id]);
+    tmux(
+        &fixture,
+        &["set-option", "-p", "-t", &pane, "@vibetree_role", "main"],
+    );
+    assert_eq!(
+        find(&daemon, "console").await.status,
+        Some(VibeStatus::Running)
+    );
+
+    daemon.tick().await.unwrap();
+    let placeholder = tmux(
+        &fixture,
+        &[
+            "new-session",
+            "-d",
+            "-s",
+            "ui",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "sleep 600",
+        ],
+    );
+    tmux(
+        &fixture,
+        &["swap-pane", "-d", "-s", &pane, "-t", &placeholder],
+    );
+    let console = find(&daemon, "console").await;
+    assert_eq!(console.status, Some(VibeStatus::Running));
+    assert_eq!(console.tmux_session.as_deref(), Some("vt-test-console"));
+}
