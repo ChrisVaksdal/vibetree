@@ -173,6 +173,9 @@ pub async fn dispatch(daemon: &mut Daemon, request: Request) -> Response {
             .await
             .map(|note| Response::Done { note: Some(note) }),
         Request::Event(event) => daemon.event(event).map(|()| Response::Done { note: None }),
+        Request::Feedback(report) => daemon
+            .feedback(report)
+            .map(|note| Response::Done { note: Some(note) }),
         Request::Shutdown => Ok(Response::Done {
             note: Some("daemon stopping; vibe sessions keep running".into()),
         }),

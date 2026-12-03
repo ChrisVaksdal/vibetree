@@ -49,6 +49,9 @@ pub enum Request {
     /// What an orchestrating vibe needs to know about the tree (its MCP
     /// server's instructions).
     Briefing,
+    /// Appends a report to the feedback ledger. The daemon fills in its
+    /// release and vibetree when the report has none.
+    Feedback(crate::feedback::Report),
     /// A request made by an orchestrating vibe through its MCP server. The
     /// daemon checks it against the vibe's `orchestrates` (DESIGN.md 3.5).
     As {

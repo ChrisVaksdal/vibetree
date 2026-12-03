@@ -65,6 +65,8 @@ pub struct Daemon {
     /// Whether panes from older versions have been tagged (once per run).
     panes_tagged: bool,
     container_socket: ContainerSocket,
+    /// The feedback ledger, shared by every vibetree on the machine.
+    ledger_path: PathBuf,
 }
 
 /// The effective definition of a vibe, declared or spawned.
@@ -183,6 +185,7 @@ impl Daemon {
             published_badge: None,
             panes_tagged: false,
             container_socket: ContainerSocket::default(),
+            ledger_path: vibetree_core::feedback::ledger_path(locations),
         })
     }
 
@@ -728,6 +731,41 @@ impl Daemon {
         }
         self.supervise().await?;
         self.publish_badge().await
+    }
+
+    // -- feedback ---------------------------------------------------------------
+
+    /// Appends a report to the feedback ledger. Returns a note for the
+    /// reporter.
+    pub fn feedback(&self, mut report: vibetree_core::feedback::Report) -> Result<String> {
+        use std::io::Write as _;
+        if report.text.trim().is_empty() {
+            bail!("the report is empty");
+        }
+        if report.release.is_none() {
+            report.release = installed_release();
+        }
+        if report.vibetree.is_none() {
+            report.vibetree = Some(self.config.vibetree.name.clone());
+        }
+        let id = report.id.clone();
+        let mut line =
+            serde_json::to_string(&vibetree_core::feedback::LedgerRecord::Report(report))?;
+        line.push('\n');
+        if let Some(directory) = self.ledger_path.parent() {
+            std::fs::create_dir_all(directory)?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.ledger_path)
+            .and_then(|mut file| file.write_all(line.as_bytes()))
+            .with_context(|| format!("cannot write {}", self.ledger_path.display()))?;
+        log(format!("feedback {id} recorded"));
+        Ok(format!(
+            "recorded as {id} in {}",
+            self.ledger_path.display()
+        ))
     }
 
     // -- hook events -----------------------------------------------------------
@@ -1480,6 +1518,19 @@ fn vibetree_executable() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("vibetree"))
 }
 
+/// The installed release this daemon runs (see `scripts/deploy`), if it
+/// runs from one.
+fn installed_release() -> Option<String> {
+    let executable = std::env::current_exe().ok()?;
+    let text = std::fs::read_to_string(
+        executable
+            .parent()?
+            .join(vibetree_core::feedback::RELEASE_FILE_NAME),
+    )
+    .ok()?;
+    vibetree_core::feedback::describe_release(&text)
+}
+
 /// `<root>/current/<name>` for `<root>/releases/<commit>/<name>`, when that
 /// exists (`scripts/deploy`). Hooks and key bindings outlive a deploy, so
 /// they must name the release that is current, not the one that was.
@@ -1578,11 +1629,13 @@ fn owner(pane: &Pane) -> &str {
 
 /// MCP tools that only read, allowed without a permission prompt. Tools
 /// that change something go through the vibe's own permission mode.
-pub const READ_ONLY_TOOLS: [&str; 4] = [
+pub const READ_ONLY_TOOLS: [&str; 5] = [
     "list_vibes",
     "get_status",
     "list_worktrees",
     "wait_for_vibes",
+    // Writes only the feedback ledger.
+    "report_feedback",
 ];
 
 /// `--mcp-config` JSON for an orchestrating vibe: `vibetree mcp`, told who

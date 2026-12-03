@@ -67,7 +67,11 @@ impl Daemon {
             Ok(())
         };
         match request {
-            Request::Ping | Request::List | Request::Screen { .. } | Request::Briefing => Ok(()),
+            Request::Ping
+            | Request::List
+            | Request::Screen { .. }
+            | Request::Briefing
+            | Request::Feedback(_) => Ok(()),
             Request::Start { vibe } | Request::Stop { vibe } | Request::Send { vibe, .. } => {
                 control(vibe)
             }
@@ -231,6 +235,7 @@ impl Daemon {
 - A vibe that needs input waits for a person: a permission prompt, or a dialog such as trusting a new repository's folder. Tell the person which vibe; you cannot answer it.
 - stop_vibe stops a runner and keeps its worktree. remove_worktree removes a finished vibe and its worktree, and only when nothing would be lost; otherwise it reports what is unsaved, and the person decides.
 - Do not create or edit vibetree.toml; roles and repositories are the person's to change.
+- When VibeTree itself fails or gets in the way (a tool errors, a status is wrong, a vibe will not start), tell report_feedback what you did, what happened and what you expected. Reports about the work in a repository belong elsewhere.
 ",
         );
         text

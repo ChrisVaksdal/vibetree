@@ -1,6 +1,7 @@
 mod client;
 mod config_check;
 mod container;
+mod feedback;
 mod guard;
 mod hook;
 mod located;
@@ -99,6 +100,25 @@ enum Command {
     /// Control the daemon.
     #[command(subcommand)]
     Daemon(DaemonCommand),
+    /// Report a bug, friction or an idea about VibeTree itself.
+    ///
+    /// `vibetree feedback "the tree froze when ..."`, or `-` to read stdin.
+    /// `--list` shows what is open, `--resolve <id> <note>` closes a report.
+    Feedback {
+        /// What happened. With --resolve: how it was resolved.
+        text: Vec<String>,
+        #[arg(long, short, value_enum, default_value = "friction")]
+        kind: KindArgument,
+        /// Show open reports.
+        #[arg(long, conflicts_with = "resolve")]
+        list: bool,
+        /// With --list: resolved reports too.
+        #[arg(long, requires = "list")]
+        all: bool,
+        /// Resolve the report with this id.
+        #[arg(long, value_name = "ID")]
+        resolve: Option<String>,
+    },
     /// Forward a Claude Code hook event to the daemon (run by Claude Code).
     #[command(hide = true)]
     Hook,
@@ -117,6 +137,23 @@ enum Command {
         #[arg(last = true)]
         command: Vec<String>,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum KindArgument {
+    Bug,
+    Friction,
+    Idea,
+}
+
+impl From<KindArgument> for vibetree_core::feedback::FeedbackKind {
+    fn from(kind: KindArgument) -> Self {
+        match kind {
+            KindArgument::Bug => Self::Bug,
+            KindArgument::Friction => Self::Friction,
+            KindArgument::Idea => Self::Idea,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -221,6 +258,17 @@ fn main() -> ExitCode {
         }
         Command::Config(ConfigCommand::Check) => return exit(config_check::run(file)),
         Command::Daemon(command) => daemon(file, command),
+        Command::Feedback {
+            text,
+            kind,
+            list,
+            all,
+            resolve,
+        } => match (list, resolve) {
+            (true, _) => feedback::list(all),
+            (false, Some(id)) => feedback::resolve(&id, &text),
+            (false, None) => feedback::report(file, kind.into(), &text),
+        },
         Command::Hook => return hook::run(),
         Command::Mcp => return mcp::run(),
         Command::Guard => return guard::run(),

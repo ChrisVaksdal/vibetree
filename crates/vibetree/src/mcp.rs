@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
+use vibetree_core::feedback::{FeedbackKind, Report, report_id};
 use vibetree_core::protocol::{Origin, Request, Response, SpawnRequest, VibeNode};
 use vibetree_core::{Name, VibeId, VibePath, VibeStatus};
 
@@ -48,6 +49,8 @@ pub fn run() -> ExitCode {
 struct Server {
     client: Client,
     caller: VibePath,
+    /// The caller's full vibe id, as a feedback reporter.
+    caller_id: String,
 }
 
 fn serve() -> Result<()> {
@@ -60,9 +63,11 @@ fn serve() -> Result<()> {
         .parse::<VibeId>()
         .map_err(|error| anyhow!("{error}"))?
         .path;
+    let id = id.clone();
     let server = Server {
         client: Client::at(socket),
         caller,
+        caller_id: id,
     };
 
     let stdin = std::io::stdin();
@@ -165,6 +170,32 @@ impl Server {
 
     fn tool(&self, name: &str, arguments: &Arguments) -> Result<String> {
         match name {
+            "report_feedback" => {
+                let text = arguments.text("text")?;
+                let kind = match arguments.optional_text("kind")?.as_deref() {
+                    None | Some("friction") => FeedbackKind::Friction,
+                    Some("bug") => FeedbackKind::Bug,
+                    Some("idea") => FeedbackKind::Idea,
+                    Some(other) => bail!("kind must be bug, friction or idea, not {other}"),
+                };
+                let elapsed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let report = Report {
+                    id: report_id(elapsed.as_nanos(), &text),
+                    time: elapsed.as_secs(),
+                    kind,
+                    text,
+                    reporter: self.caller_id.clone(),
+                    release: None,
+                    vibetree: None,
+                    directory: None,
+                };
+                match self.request(Request::Feedback(report))? {
+                    Response::Done { note } => Ok(note.unwrap_or_else(|| "recorded".into())),
+                    other => bail!("unexpected answer: {other:?}"),
+                }
+            }
             "list_vibes" => {
                 let scope = arguments.optional_path("scope")?.unwrap_or_default();
                 let nodes = self.tree()?;
@@ -531,6 +562,14 @@ fn tools() -> Value {
             "annotations": { "destructiveHint": true }
         },
         {
+            "name": "report_feedback",
+            "description": "Report a bug, friction or an idea about VibeTree itself (this tool server, the tree, the daemon, the TUI), not about the work in a repository. Use it when a VibeTree tool fails or behaves unexpectedly, or when something about working through VibeTree gets in the way. Say what you did, what happened and what you expected. The operator triages these reports.",
+            "inputSchema": { "type": "object", "required": ["text"], "properties": {
+                "text": { "type": "string" },
+                "kind": { "type": "string", "enum": ["bug", "friction", "idea"], "description": "Default friction" }
+            }}
+        },
+        {
             "name": "wait_for_vibes",
             "description": "Wait until vibes stop working (idle, needing input, or exited), then return their statuses. Use after spawn_vibe or send_message instead of polling. For claude vibes; shell and command vibes count as working until they exit.",
             "inputSchema": { "type": "object", "required": ["vibes"], "properties": {
@@ -580,6 +619,7 @@ mod tests {
         let server = Server {
             client: Client::at(PathBuf::from("/nonexistent")),
             caller: VibePath::stem(),
+            caller_id: "host/tree".into(),
         };
         assert!(
             server
@@ -593,7 +633,7 @@ mod tests {
         let tools = server
             .handle(&json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
     }
 
     #[test]

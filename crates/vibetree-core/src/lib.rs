@@ -5,6 +5,7 @@
 //! exception is [`locations`], which reads environment variables.
 
 pub mod config;
+pub mod feedback;
 pub mod locations;
 pub mod name;
 pub mod protocol;
