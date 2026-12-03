@@ -1,10 +1,20 @@
+mod client;
 mod config_check;
 mod located;
+mod setup;
+mod vibes;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
+use vibetree_core::locations::Locations;
+use vibetree_core::protocol::Request;
+use vibetree_core::{Name, VibePath};
+
+use crate::client::{Client, LOG_FILE_NAME};
+use crate::vibes::{SpawnArguments, parse_vibe};
 
 #[derive(Parser)]
 #[command(
@@ -13,37 +23,197 @@ use clap::{Parser, Subcommand};
     about = "Terminal orchestrator for Claude Code agents"
 )]
 struct Arguments {
+    /// Config file. Default: the nearest vibetree.toml in this directory or above.
+    #[arg(long, short, global = true)]
+    file: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Work with the workspace configuration.
+    /// Show the tree with statuses.
+    #[command(alias = "list")]
+    Ls,
+    /// Start a vibe's runner. Vibe paths look like `experts/web-expert`; `/` is the stem.
+    Start {
+        #[arg(value_parser = parse_vibe)]
+        vibe: VibePath,
+    },
+    /// Stop a vibe's runner. Its worktree stays.
+    Stop {
+        #[arg(value_parser = parse_vibe)]
+        vibe: VibePath,
+    },
+    /// Attach this terminal to a vibe's tmux session, starting it if needed.
+    Attach {
+        #[arg(value_parser = parse_vibe)]
+        vibe: VibePath,
+    },
+    /// Spawn a vibe under a parent, from the nearest template.
+    Spawn(Spawn),
+    /// Turn an existing worktree into a spawned vibe.
+    Adopt {
+        #[arg(value_parser = parse_vibe)]
+        parent: VibePath,
+        worktree: PathBuf,
+        /// Default: the worktree's directory name.
+        #[arg(long)]
+        name: Option<Name>,
+    },
+    /// Remove a spawned vibe and its worktree; deletes the branch if merged.
+    Remove {
+        #[arg(value_parser = parse_vibe)]
+        vibe: VibePath,
+        /// Remove even with uncommitted or unpushed work.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Create a vibetree.toml for the git repositories in a directory.
+    Init {
+        /// Default: the current directory.
+        directory: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<Name>,
+    },
+    /// Manage repositories in the config.
+    #[command(subcommand)]
+    Repo(RepoCommand),
+    /// Work with the configuration.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Control the daemon.
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
+}
+
+#[derive(Args)]
+struct Spawn {
+    #[arg(value_parser = parse_vibe)]
+    parent: VibePath,
+    name: Name,
+    #[arg(long = "repo")]
+    repository: Option<Name>,
+    /// Default: the template's branch prefix plus the name.
+    #[arg(long)]
+    branch: Option<String>,
+    /// Base for a new branch. Default: origin/<default branch>.
+    #[arg(long)]
+    base: Option<String>,
+    /// First message to a claude runner.
+    #[arg(long, conflicts_with = "prompt_file")]
+    prompt: Option<String>,
+    #[arg(long)]
+    prompt_file: Option<PathBuf>,
+    /// Attach to the new vibe afterwards.
+    #[arg(long, short)]
+    attach: bool,
+}
+
+#[derive(Subcommand)]
+enum RepoCommand {
+    /// Add a repository by local path or git URL (cloned into the root).
+    Add {
+        source: String,
+        #[arg(long)]
+        name: Option<Name>,
+    },
 }
 
 #[derive(Subcommand)]
 enum ConfigCommand {
     /// Validate vibetree.toml and check it against the filesystem.
-    Check {
-        /// Config file. Default: the nearest vibetree.toml in this directory or above.
-        #[arg(long, short)]
-        file: Option<PathBuf>,
-    },
+    Check,
+}
+
+#[derive(Subcommand)]
+enum DaemonCommand {
+    /// Start the daemon if it is not running.
+    Start,
+    /// Stop the daemon. Vibe sessions keep running in tmux.
+    Stop,
+    /// Show whether the daemon runs.
+    Status,
 }
 
 fn main() -> ExitCode {
     let arguments = Arguments::parse();
+    let file = arguments.file.as_deref();
     let result = match arguments.command {
-        Command::Config(ConfigCommand::Check { file }) => config_check::run(file.as_deref()),
-    };
-    match result {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            ExitCode::FAILURE
+        Command::Ls => vibes::list(file),
+        Command::Start { vibe } => vibes::start(file, vibe),
+        Command::Stop { vibe } => vibes::stop(file, vibe),
+        Command::Attach { vibe } => vibes::attach(file, vibe),
+        Command::Spawn(spawn) => vibes::spawn(
+            file,
+            SpawnArguments {
+                parent: spawn.parent,
+                name: spawn.name,
+                repository: spawn.repository,
+                branch: spawn.branch,
+                base: spawn.base,
+                prompt: spawn.prompt,
+                prompt_file: spawn.prompt_file,
+                attach: spawn.attach,
+            },
+        ),
+        Command::Adopt {
+            parent,
+            worktree,
+            name,
+        } => vibes::adopt(file, parent, worktree, name),
+        Command::Remove { vibe, force } => vibes::remove(file, vibe, force),
+        Command::Init { directory, name } => setup::init(directory, name),
+        Command::Repo(RepoCommand::Add { source, name }) => {
+            setup::add_repository(file, &source, name)
         }
+        Command::Config(ConfigCommand::Check) => return exit(config_check::run(file)),
+        Command::Daemon(command) => daemon(file, command),
+    };
+    exit(result.map(|()| ExitCode::SUCCESS))
+}
+
+fn exit(result: Result<ExitCode>) -> ExitCode {
+    result.unwrap_or_else(|error| {
+        eprintln!("error: {error:#}");
+        ExitCode::FAILURE
+    })
+}
+
+fn daemon(file: Option<&std::path::Path>, command: DaemonCommand) -> Result<()> {
+    let located = located::load(file)?;
+    let locations = Locations::from_environment();
+    let name = &located.config.vibetree.name;
+    let client = Client::new(&locations, name);
+    let log = locations.state_directory(name).join(LOG_FILE_NAME);
+    match command {
+        DaemonCommand::Start => {
+            let info = client.connect_or_start(&locations, name, &located.path)?;
+            println!(
+                "daemon for {} runs (process {})",
+                info.vibetree, info.process_id
+            );
+        }
+        DaemonCommand::Stop => match client.ping() {
+            None => println!("daemon for {name} is not running"),
+            Some(_) => {
+                client.call(&Request::Shutdown)?;
+                println!("daemon for {name} stopped; vibe sessions keep running in tmux");
+            }
+        },
+        DaemonCommand::Status => match client.ping() {
+            None => println!("daemon for {name} is not running"),
+            Some(info) => {
+                println!("daemon for {} runs", info.vibetree);
+                println!("  process  {}", info.process_id);
+                println!("  config   {}", info.config.display());
+                println!("  host     {}", info.host);
+                println!("  tmux     tmux -L {}", info.tmux_socket);
+                println!("  socket   {}", locations.socket(name).display());
+                println!("  log      {}", log.display());
+            }
+        },
     }
+    Ok(())
 }
