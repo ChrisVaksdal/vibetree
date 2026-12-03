@@ -1,5 +1,6 @@
 //! Commands that act on vibes through the daemon.
 
+use std::ffi::OsString;
 use std::io::{IsTerminal, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -38,10 +39,7 @@ impl Session {
     }
 
     pub fn vibe(&self, request: &Request) -> Result<VibeNode> {
-        match self.client.call(request)? {
-            Response::Vibe(node) => Ok(node),
-            other => Err(anyhow!("unexpected answer: {other:?}")),
-        }
+        expect_vibe(self.client.call(request)?)
     }
 
     pub fn tree(&self) -> Result<Vec<VibeNode>> {
@@ -133,14 +131,46 @@ pub fn send(config: Option<&Path>, vibe: VibePath, text: &[String]) -> Result<()
     let stdin = std::io::stdin();
     let is_terminal = stdin.is_terminal();
     let text = message_text(text, &mut stdin.lock(), is_terminal)?;
-    let session = Session::open(config)?;
-    let node = session.vibe(&Request::Send { vibe, text })?;
+    let request = Request::Send { vibe, text };
+    let bridge = bridge_socket(
+        config,
+        located::config_path(config),
+        std::env::var_os("VIBETREE_SOCKET"),
+    )?;
+    let node = match bridge {
+        Some(socket) => expect_vibe(Client::at(socket).call(&request)?)?,
+        None => Session::open(config)?.vibe(&request)?,
+    };
     println!(
         "sent to {}: {}",
         display(&node.path),
         node.status.map(tree_view::status_text).unwrap_or_default()
     );
     Ok(())
+}
+
+/// The daemon socket to use instead of the config: `VIBETREE_SOCKET`, when
+/// no vibetree.toml is found and none was given. That is a vibe in a
+/// container, whose workspace is the repository, not the vibetree root.
+/// Only as a fallback: an agent testing with its own daemon inherits its
+/// vibe's `VIBETREE_SOCKET`, which points at the live one.
+fn bridge_socket(
+    file: Option<&Path>,
+    config: Result<PathBuf>,
+    socket: Option<OsString>,
+) -> Result<Option<PathBuf>> {
+    match (config, file, socket) {
+        (Ok(_), _, _) => Ok(None),
+        (Err(_), None, Some(socket)) => Ok(Some(PathBuf::from(socket))),
+        (Err(error), _, _) => Err(error),
+    }
+}
+
+fn expect_vibe(response: Response) -> Result<VibeNode> {
+    match response {
+        Response::Vibe(node) => Ok(node),
+        other => Err(anyhow!("unexpected answer: {other:?}")),
+    }
 }
 
 /// What `vibetree send` sends. Stdin is read only when it is not a
@@ -311,6 +341,27 @@ mod tests {
             "first\n  second"
         );
         assert_eq!(text(&["-"], "from stdin\n", false).unwrap(), "from stdin");
+    }
+
+    #[test]
+    fn containers_reach_the_daemon_through_vibetree_socket() {
+        let found = || Ok(PathBuf::from("/tree/vibetree.toml"));
+        let missing = || Err(anyhow!("no vibetree.toml found"));
+        let socket = || Some(OsString::from("/claude/vibetree/run/test.sock"));
+
+        // No config in reach: the socket the daemon gave the vibe.
+        assert_eq!(
+            bridge_socket(None, missing(), socket()).unwrap(),
+            Some(PathBuf::from("/claude/vibetree/run/test.sock"))
+        );
+        // A config wins, so a test daemon is never bypassed for the live one.
+        assert_eq!(bridge_socket(None, found(), socket()).unwrap(), None);
+        // An explicit --file that cannot be read is an error, not a fallback.
+        let file = Path::new("/elsewhere/vibetree.toml");
+        assert!(bridge_socket(Some(file), missing(), socket()).is_err());
+        // Outside a vibe the config error stands.
+        let error = bridge_socket(None, missing(), None).unwrap_err();
+        assert!(error.to_string().contains("no vibetree.toml"), "{error}");
     }
 
     #[test]
