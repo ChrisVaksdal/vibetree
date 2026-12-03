@@ -48,6 +48,8 @@ pub struct Pane {
     /// Last output in the pane's window, in seconds since the Unix epoch.
     /// Per window: a companion shell in a split counts too.
     pub activity: Option<u64>,
+    /// Set by `vibetree container-exec` while it prepares the container.
+    pub preparing: bool,
 }
 
 /// Where the companion shell goes.
@@ -115,7 +117,7 @@ impl Tmux {
     pub async fn panes(&self) -> Result<Vec<Pane>> {
         // The pane id goes last: it is never empty, so trimming the output
         // cannot drop an empty trailing field.
-        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_session_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{pane_id}";
+        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_session_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{@vibetree_preparing}\t#{pane_id}";
         let output = match self.run(["list-panes", "-a", "-F", FORMAT]).await {
             Ok(output) => output,
             Err(error) if is_no_server(&error) => return Ok(Vec::new()),
@@ -133,6 +135,7 @@ impl Tmux {
                     dead,
                     dead_status,
                     activity,
+                    preparing,
                     pane_id,
                 ] = fields.as_slice()
                 else {
@@ -147,6 +150,7 @@ impl Tmux {
                     dead: *dead == "1",
                     dead_status: dead_status.parse().ok(),
                     activity: activity.parse().ok(),
+                    preparing: !preparing.is_empty(),
                 })
             })
             .collect())

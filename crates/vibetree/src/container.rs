@@ -26,19 +26,10 @@ exec "$@""#;
 pub fn run(plan: &str, command: Vec<String>) -> Result<ExitCode> {
     let plan: ContainerPlan =
         serde_json::from_str(plan).context("the container plan is not valid JSON")?;
-    let container = up(&plan)?;
-    let mounts = mounts(&container.container_id)?;
-    let map = PathMap::new(&mounts, &plan.claude_directory)?;
-    check_bridge(&container.container_id, &map);
-
-    let directory = map.translate_path(&plan.directory).unwrap_or_else(|| {
-        eprintln!(
-            "vibetree: {} is not mounted in the container; starting in {}",
-            plan.directory.display(),
-            container.remote_workspace_folder
-        );
-        container.remote_workspace_folder.clone()
-    });
+    mark_preparing(true);
+    let prepared = prepare(&plan);
+    mark_preparing(false);
+    let (map, directory) = prepared?;
 
     let mut exec = Command::new("devcontainer");
     exec.current_dir(&plan.workspace).arg("exec");
@@ -52,6 +43,45 @@ pub fn run(plan: &str, command: Vec<String>) -> Result<ExitCode> {
     // Only returns on failure.
     let error = exec.exec();
     Err(anyhow!("cannot run devcontainer exec: {error}"))
+}
+
+/// Tells the daemon, through a pane option, that this pane is still
+/// preparing its container: a quiet build is then `starting`, not a vibe
+/// waiting for an answer.
+fn mark_preparing(preparing: bool) {
+    let (Ok(socket), Ok(pane)) = (
+        std::env::var("VIBETREE_TMUX_SOCKET"),
+        std::env::var("TMUX_PANE"),
+    ) else {
+        return;
+    };
+    let mut command = Command::new("tmux");
+    command.args(["-L", &socket, "set-option", "-p", "-t", &pane]);
+    if preparing {
+        command.args(["@vibetree_preparing", "1"]);
+    } else {
+        command.args(["-u", "@vibetree_preparing"]);
+    }
+    let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Starts the container and works out the path map and the directory to
+/// run in.
+fn prepare(plan: &ContainerPlan) -> Result<(PathMap, String)> {
+    let container = up(plan)?;
+    let mounts = mounts(&container.container_id)?;
+    let map = PathMap::new(&mounts, &plan.claude_directory)?;
+    check_bridge(&container.container_id, &map);
+
+    let directory = map.translate_path(&plan.directory).unwrap_or_else(|| {
+        eprintln!(
+            "vibetree: {} is not mounted in the container; starting in {}",
+            plan.directory.display(),
+            container.remote_workspace_folder
+        );
+        container.remote_workspace_folder.clone()
+    });
+    Ok((map, directory))
 }
 
 /// `--workspace-folder`, `--config` and `--id-label`: which container. `up`

@@ -112,6 +112,9 @@ impl Live<'_> {
             Some(pane) if pane.dead => VibeStatus::Exited {
                 code: pane.dead_status,
             },
+            // Its container is being built or started: quiet, but no one
+            // needs to answer anything.
+            Some(pane) if pane.preparing => VibeStatus::Starting,
             Some(_) => match self.hook {
                 Some((VibeStatus::Running, _)) if self.quiet_since().is_some() => VibeStatus::Idle,
                 Some((status, _)) => status,
@@ -1746,6 +1749,7 @@ mod tests {
             dead,
             dead_status,
             activity: Some(1000),
+            preparing: false,
         }
     }
 
@@ -1807,6 +1811,16 @@ mod tests {
             ..quiet
         };
         assert_eq!(stuck.status(), VibeStatus::NeedsInput);
+        // Unless the pane is still preparing its container.
+        let preparing = Pane {
+            preparing: true,
+            ..alive.clone()
+        };
+        let building = Live {
+            main: Some(&preparing),
+            ..stuck
+        };
+        assert_eq!(building.status(), VibeStatus::Starting);
     }
 
     #[test]
