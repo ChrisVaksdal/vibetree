@@ -16,6 +16,7 @@ use vibetree_core::config::ResolvedEnvironment;
 use vibetree_core::protocol::ContainerPlan;
 
 use super::{Daemon, Spec, log, vibetree_executable};
+use crate::tmux::Pane;
 
 /// Label on a vibe's own container (`isolate = true`): the vibe id.
 const VIBE_LABEL: &str = "vibetree.vibe";
@@ -63,6 +64,18 @@ impl Daemon {
         })
     }
 
+    /// Whether a living pane of this vibetree was started in a container.
+    fn runs_in_a_container(&self, panes: &[Pane]) -> bool {
+        let known: Vec<String> = self
+            .all_paths()
+            .iter()
+            .map(|path| self.vibe_id(path))
+            .collect();
+        panes
+            .iter()
+            .any(|pane| pane.container && !pane.dead && known.contains(&pane.vibe_id))
+    }
+
     fn bridge_directory(&self) -> Result<PathBuf> {
         self.claude_directory
             .as_ref()
@@ -86,9 +99,11 @@ impl Daemon {
     }
 
     /// After a restart: hooks of container vibes that still run need the
-    /// bridge socket again.
-    pub(super) fn prepare_bridge_if_used(&mut self) {
-        if self.uses_containers()
+    /// bridge socket again. That includes a vibe started in a container
+    /// whose repository has since moved to the host: its hooks still call
+    /// the bridge until it restarts.
+    pub(super) fn prepare_bridge_if_used(&mut self, panes: &[Pane]) {
+        if (self.uses_containers() || self.runs_in_a_container(panes))
             && let Err(error) = self.bridge()
         {
             log(format!("containers: {error:#}"));

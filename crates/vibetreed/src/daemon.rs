@@ -737,7 +737,8 @@ impl Daemon {
             self.tag_older_panes().await?;
             self.configure_existing_sessions().await;
             self.repair_repositories().await;
-            self.prepare_bridge_if_used();
+            let panes = self.tmux.panes().await?;
+            self.prepare_bridge_if_used(&panes);
             self.panes_tagged = true;
         }
         self.supervise().await?;
