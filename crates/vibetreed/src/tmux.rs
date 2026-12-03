@@ -11,6 +11,10 @@
 //!   config, which may have moved the repository since.
 //! - session option `@vibetree_session_id`: the vibe whose home the session
 //!   is, so a pane swapped elsewhere still knows where it belongs
+//! - pane option `@vibetree_started`: when the pane's runner started, in
+//!   seconds since the Unix epoch. `vibetree container-exec` moves it to
+//!   when the container was ready. tmux keeps it across daemon restarts,
+//!   and tmux has no start time of its own for a pane.
 //!
 //! Sessions made before pane ids existed carry `@vibetree_id` as a session
 //! option; `#{@vibetree_id}` falls back to it, so they keep working.
@@ -25,6 +29,8 @@ use tokio::process::Command;
 
 pub const ROLE_MAIN: &str = "main";
 pub const ROLE_SHELL: &str = "shell";
+/// Also set by `vibetree container-exec`, which spells it out.
+const STARTED_OPTION: &str = "@vibetree_started";
 
 const ENVIRONMENT_HOST: &str = "host";
 const ENVIRONMENT_CONTAINER: &str = "container";
@@ -59,6 +65,13 @@ pub struct Pane {
     /// The pane's process was started in a container rather than on the
     /// host.
     pub container: bool,
+    /// When the runner started (`@vibetree_started`). Missing on panes
+    /// made by older versions.
+    pub started: Option<u64>,
+    /// When the process exited, for a dead pane (`pane_dead_time`).
+    pub dead_since: Option<u64>,
+    /// The pane's process id (`pane_pid`).
+    pub process: Option<u32>,
 }
 
 /// Where the companion shell goes.
@@ -133,7 +146,7 @@ impl Tmux {
         // by their start command instead: a container pane runs
         // `vibetree container-exec`. tmux matches it, so the command itself
         // (a prompt can hold newlines) never reaches this output.
-        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_session_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{@vibetree_preparing}\t#{@vibetree_environment}\t#{m:*vibetree container-exec *,#{pane_start_command}}\t#{pane_id}";
+        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_session_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{@vibetree_preparing}\t#{@vibetree_environment}\t#{m:*vibetree container-exec *,#{pane_start_command}}\t#{@vibetree_started}\t#{pane_dead_time}\t#{pane_pid}\t#{pane_id}";
         let output = match self.run(["list-panes", "-a", "-F", FORMAT]).await {
             Ok(output) => output,
             Err(error) if is_no_server(&error) => return Ok(Vec::new()),
@@ -154,6 +167,9 @@ impl Tmux {
                     preparing,
                     environment,
                     started_by_container_exec,
+                    started,
+                    dead_since,
+                    process,
                     pane_id,
                 ] = fields.as_slice()
                 else {
@@ -170,6 +186,9 @@ impl Tmux {
                     activity: activity.parse().ok(),
                     preparing: !preparing.is_empty(),
                     container: started_in_container(environment, started_by_container_exec),
+                    started: started.parse().ok(),
+                    dead_since: dead_since.parse().ok(),
+                    process: process.parse().ok(),
                 })
             })
             .collect())
@@ -292,6 +311,7 @@ impl Tmux {
         } else {
             ENVIRONMENT_HOST
         };
+        let started = crate::state::now().to_string();
         self.run([
             "set-option",
             "-p",
@@ -313,6 +333,28 @@ impl Tmux {
             pane_id,
             "@vibetree_environment",
             environment,
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            pane_id,
+            STARTED_OPTION,
+            &started,
+        ])
+        .await
+        .map(drop)
+    }
+
+    /// Records when a pane's runner started, for panes made by versions
+    /// that did not.
+    pub async fn set_started(&self, pane_id: &str, started: u64) -> Result<()> {
+        self.run([
+            "set-option",
+            "-p",
+            "-t",
+            pane_id,
+            STARTED_OPTION,
+            &started.to_string(),
         ])
         .await
         .map(drop)

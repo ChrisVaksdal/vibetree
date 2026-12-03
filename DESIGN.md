@@ -215,6 +215,8 @@ Note: with auto mode on (your Claude settings), Claude rarely asks for permissio
 
 **`command` and `shell` vibes** get process status from tmux (`pane_dead`, `pane_dead_status`).
 
+**When a status began** comes from durable sources, so a daemon restart does not reset the age the tree shows: the hook that set it (daemon state), `pane_dead_time` for `exited`, and for `starting` and `running` the pane option `@vibetree_started`. The daemon sets that option when it creates a pane (tmux has no pane start time of its own), and `vibetree container-exec` moves it to the moment the container is ready. Panes made before the option existed get it once from their process's elapsed time (`ps -o etimes`). Only when no source knows (a `dormant` vibe) does the age count from when the daemon first saw the status.
+
 Claude Code flags used (verified against 2.1.335):
 
 - `--session-id <uuid>`: each `claude` vibe gets a fixed session id, kept in daemon state. When a transcript for it exists under `~/.claude/projects/` (or `$CLAUDE_CONFIG_DIR`), the next start uses `--resume <uuid>` instead, so a vibe continues its conversation after the session ends or the machine reboots. The prompt is only sent to a fresh session.
