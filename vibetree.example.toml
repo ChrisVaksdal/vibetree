@@ -46,12 +46,14 @@ environment = "host"            # ignore the repository's devcontainer
 
 [stem]                          # omit runner for no orchestrator
 runner = "claude"
-prompt_file = "prompts/orchestrator.md"
+orchestrates = ["/"]            # MCP tools to spawn and steer vibes; "/" is the whole tree
+prompt_file = "prompts/orchestrator.md"   # optional: added to the built-in briefing
 
 [[vibe]]
 name = "router"
 description = "Routes questions and handoffs, summarizes state"
 runner = "claude"
+orchestrates = ["experts", "housekeeping"]   # only these subtrees
 arguments = ["--model", "claude-haiku-5-5"]
 start = "always"                # always | on_demand (default)
 

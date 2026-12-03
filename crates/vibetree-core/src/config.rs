@@ -236,6 +236,9 @@ pub struct Vibe {
     pub arguments: Vec<String>,
     pub companion_shell: CompanionShellOverride,
     pub template: Option<Template>,
+    /// Subtrees this vibe may control through VibeTree's MCP server
+    /// (DESIGN.md 3.5). Empty: no MCP server. The stem is `/`.
+    pub orchestrates: Vec<VibePath>,
 }
 
 /// How a declared vibe's spawned children are made.
@@ -498,6 +501,8 @@ struct RawVibe {
     #[serde(default)]
     companion_shell: CompanionShellOverride,
     template: Option<RawTemplate>,
+    #[serde(default)]
+    orchestrates: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -612,6 +617,24 @@ impl RawConfig {
             let location = format!("vibe[{path}]");
             let vibe = validate_vibe(&mut issues, &location, path, raw, &repository_names);
             vibes.push(vibe);
+        }
+
+        // What a vibe orchestrates must exist when the config is read.
+        // Spawned vibes appear later, inside these subtrees.
+        for vibe in std::iter::once(&stem).chain(&vibes) {
+            for target in &vibe.orchestrates {
+                if !target.is_stem() && !vibes.iter().any(|declared| &declared.path == target) {
+                    let location = if vibe.path.is_stem() {
+                        "stem".to_owned()
+                    } else {
+                        format!("vibe[{}]", vibe.path)
+                    };
+                    issues.push(
+                        format!("{location}.orchestrates"),
+                        format!("no declared vibe {target}"),
+                    );
+                }
+            }
         }
 
         let widgets = match self.widgets.right_rail {
@@ -909,6 +932,20 @@ fn validate_vibe(
         .template
         .map(|template| validate_template(issues, &field("template"), template, repositories));
 
+    let mut orchestrates = Vec::new();
+    for text in &raw.orchestrates {
+        match text.trim_matches('/').parse::<VibePath>() {
+            Ok(path) => orchestrates.push(path),
+            Err(error) => issues.push(field("orchestrates"), format!("{text:?}: {error}")),
+        }
+    }
+    if !orchestrates.is_empty() && runner != Some(Runner::Claude) {
+        issues.push(
+            field("orchestrates"),
+            "only a claude runner can orchestrate",
+        );
+    }
+
     Vibe {
         path,
         description: raw.description,
@@ -920,6 +957,7 @@ fn validate_vibe(
         arguments: raw.arguments,
         companion_shell: raw.companion_shell,
         template,
+        orchestrates,
     }
 }
 
@@ -1525,6 +1563,32 @@ mod tests {
                 "vibe[b].template.repositories: unknown repository \"orbit-api\" (define it under [[repository]])",
                 "vibe[b].template.branch_prefix: must not contain ' '",
                 "vibe[c].template: a prompt is only used with runner = \"claude\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn orchestrates_needs_claude_and_declared_targets() {
+        let config = Config::parse(&format!(
+            "{HEADER}\n[stem]\nrunner = \"claude\"\norchestrates = [\"/\"]\n\
+             [[vibe]]\nname = \"experts\"\n\
+             [[vibe]]\nname = \"router\"\nrunner = \"claude\"\norchestrates = [\"experts\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(config.stem.orchestrates, vec![VibePath::stem()]);
+        assert_eq!(
+            config.vibe(&path("router")).unwrap().orchestrates,
+            vec![path("experts")]
+        );
+
+        assert_eq!(
+            issues(
+                "[[vibe]]\nname = \"watch\"\nrunner = \"shell\"\norchestrates = [\"/\"]\n\
+                 [[vibe]]\nname = \"lead\"\nrunner = \"claude\"\norchestrates = [\"nowhere\"]\n"
+            ),
+            [
+                "vibe[watch].orchestrates: only a claude runner can orchestrate",
+                "vibe[lead].orchestrates: no declared vibe nowhere",
             ]
         );
     }
