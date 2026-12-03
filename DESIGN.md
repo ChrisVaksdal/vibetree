@@ -163,6 +163,8 @@ What building swap showed:
 - New con: tmux tracks activity per window, so a `claude` pane inside the UI window takes the UI window's activity. The UI redraws every second, so the quiet fallback (3.3: interrupted with Esc, shown as idle after 15 s) cannot fire for the vibe on display. Hook statuses are unaffected. A content-hash check in the daemon would fix it if it matters.
 - Resize churn is real but brief: Claude redraws once on each swap.
 
+Moving between the tree and a vibe was the hardest part to understand in first use, so both modes now follow one rule: `Enter` goes into a vibe, `prefix t` comes back to the tree (in swap mode it focuses the tree pane, in switch mode it switches session and focuses the tree). Where keys go is always shown: the tree's header line and a dimmed tree when it lacks focus (the UI polls tmux's `pane_active`; terminal focus events would also fire when the whole terminal loses focus), a `KEYS GO HERE` pane title in the UI window, and a `prefix t: tree` hint in vibe sessions' status lines.
+
 What building switch showed: it needed no recovery code at all, and the popup plus badge make the hidden tree less of a problem than expected.
 
 Not decided yet. Both need a week of real use; the choice goes here with the reason.

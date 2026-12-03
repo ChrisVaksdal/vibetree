@@ -85,6 +85,14 @@ impl Slot {
     /// Finds the slot of the UI pane `own_pane`, or makes one. Recovers
     /// from a UI that exited with a vibe swapped in.
     pub fn open(tmux: &Tmux, own_pane: &str) -> Result<Self> {
+        match Self::find(tmux, own_pane)? {
+            Some(slot) => Ok(slot),
+            None => Self::create(tmux, own_pane),
+        }
+    }
+
+    /// The slot a previous run of the UI in this pane left behind.
+    pub fn find(tmux: &Tmux, own_pane: &str) -> Result<Option<Self>> {
         let window = tmux.run(&["display-message", "-p", "-t", own_pane, "#{window_id}"])?;
         let panes = tmux.run(&[
             "list-panes",
@@ -108,12 +116,13 @@ impl Slot {
                 borrowed = Some((*pane).to_owned());
             }
         }
-        if let Some(placeholder) = placeholder {
-            return Ok(Self {
-                placeholder,
-                shown: borrowed,
-            });
-        }
+        Ok(placeholder.map(|placeholder| Self {
+            placeholder,
+            shown: borrowed,
+        }))
+    }
+
+    fn create(tmux: &Tmux, own_pane: &str) -> Result<Self> {
         let placeholder = tmux.run(&[
             "split-window",
             "-h",

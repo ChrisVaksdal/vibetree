@@ -60,6 +60,6 @@ Two attach modes, both prototypes (see DESIGN.md 3.2):
 - **swap** (default inside tmux): the vibe's pane moves into a slot left of the tree. Switch panes with your usual tmux keys.
 - **switch**: the terminal switches to the vibe's own session. `vibetree ui --attach switch` starts in it.
 
-In any vibe session, `prefix t` returns to the UI and `prefix T` opens the tree as a popup. The status line shows how many vibes need input. On VibeTree's server these replace tmux's defaults for those keys (clock mode and pane title).
+One rule in both modes: **`Enter` goes into a vibe, `prefix t` comes back to the tree.** The UI always says where your keys go: the tree's header line, a yellow `KEYS GO HERE` on the focused pane's title in the UI window, and a dimmed tree when it does not have the keys. Vibe sessions show `prefix t: tree` in their status line. `prefix T` opens the tree as a popup from any vibe session. The status line shows how many vibes need input. On VibeTree's server these replace tmux's defaults for those keys (clock mode and pane title).
 
 For isolated experiments, set `VIBETREE_RUNTIME_DIR`, `VIBETREE_STATE_DIR` and `VIBETREE_TMUX_SOCKET`.

@@ -654,7 +654,10 @@ impl Daemon {
             .set_session_option(
                 pane_id,
                 "status-right",
-                &format!("#{{E:{}}}{status_right}", self.badge_option()),
+                &format!(
+                    "#{{E:{}}}#[dim]#{{prefix}} t: tree#[default] {status_right}",
+                    self.badge_option()
+                ),
             )
             .await?;
         self.tmux
@@ -1376,11 +1379,17 @@ async fn bind_keys(tmux: &Tmux) -> Result<()> {
     let tmux_command = format!("tmux -L {}", shell_quote(tmux.socket()));
     // run-shell expands formats before handing the line to sh. The checks
     // keep the keys inert in sessions that are not vibe sessions.
+    // Inside the UI session `@vibetree_tree_pane` is set: focus the tree.
+    // In a vibe session: switch to the UI session, then focus its tree.
     let to_ui = format!(
-        "[ -n '#{{@vibetree_ui}}' ] || exit 0; \
+        "if [ -n '#{{@vibetree_tree_pane}}' ]; then \
+           {tmux_command} select-pane -t '#{{@vibetree_tree_pane}}'; exit 0; fi; \
+         [ -n '#{{@vibetree_ui}}' ] || exit 0; \
          {tmux_command} has-session -t '=#{{@vibetree_ui}}' 2>/dev/null || \
          {tmux_command} new-session -d -s '#{{@vibetree_ui}}' {executable} -f '#{{@vibetree_config}}' ui; \
-         {tmux_command} switch-client -c '#{{client_name}}' -t '=#{{@vibetree_ui}}'"
+         {tmux_command} switch-client -c '#{{client_name}}' -t '=#{{@vibetree_ui}}'; \
+         tree=$({tmux_command} show-options -qv -t '=#{{@vibetree_ui}}' @vibetree_tree_pane); \
+         [ -z \"$tree\" ] || {tmux_command} select-pane -t \"$tree\""
     );
     let popup = format!(
         "[ -n '#{{@vibetree_config}}' ] || exit 0; \

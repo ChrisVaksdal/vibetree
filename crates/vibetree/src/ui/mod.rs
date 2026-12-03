@@ -28,6 +28,17 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGE_LIFETIME: Duration = Duration::from_secs(6);
 const UI_STATE_FILE_NAME: &str = "ui.json";
 
+/// Pane titles in the UI window: what each pane is, and on the focused one
+/// a marker plus the way back to the tree.
+const PANE_BORDER_FORMAT: &str = concat!(
+    "#{?pane_active,#[fg=black#,bg=yellow#,bold] KEYS GO HERE #[default] ,  }",
+    "#{?#{==:#{@vibetree_role},ui},tree,",
+    "#{?#{==:#{@vibetree_role},slot},no vibe open,",
+    "#{s|^[^/]*/[^/]*/||:@vibetree_id}#{?#{==:#{@vibetree_role},shell}, (shell),}}}",
+    "#{?pane_active,#{?#{==:#{@vibetree_role},ui},,",
+    "   #[fg=yellow]#{prefix} t: back to the tree#[default]},} ",
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachMode {
     Swap,
@@ -49,7 +60,20 @@ pub fn launch(config: Option<&Path>) -> Result<()> {
     let name = ui_session_name(session.info.vibetree.as_str());
     let tmux = Tmux::new(&socket);
     let target = format!("={name}");
-    if tmux.run(&["has-session", "-t", &target]).is_err() {
+    // A UI session whose UI has exited (older versions left it behind as a
+    // dead pane) is replaced.
+    let alive = tmux
+        .run(&[
+            "list-panes",
+            "-s",
+            "-t",
+            &target,
+            "-F",
+            "#{@vibetree_role} #{pane_dead}",
+        ])
+        .is_ok_and(|panes| panes.lines().any(|line| line == "ui 0"));
+    if !alive {
+        let _ = tmux.run(&["kill-session", "-t", &target]);
         let executable = std::env::current_exe()?;
         let config_path = session.located.path.to_string_lossy().into_owned();
         let root = session.located.root.to_string_lossy().into_owned();
@@ -64,21 +88,6 @@ pub fn launch(config: Option<&Path>) -> Result<()> {
         if !status.success() {
             return Err(anyhow!("cannot start the UI session"));
         }
-        // When the UI quits, its window goes; `prefix T` works here too.
-        tmux.run(&[
-            "set-option",
-            "-w",
-            "-t",
-            &target,
-            "remain-on-exit",
-            "off",
-            ";",
-            "set-option",
-            "-t",
-            &target,
-            "@vibetree_config",
-            &config_path,
-        ])?;
     }
     vibes::attach_session(&socket, &target)
 }
@@ -149,6 +158,12 @@ pub struct App {
     attach_after_exit: Option<String>,
     /// Redraw every cell on the next frame, not only the changed ones.
     repaint: bool,
+    /// Whether keys typed now reach the tree: whether its pane is the
+    /// active one. (Not terminal focus events: those also fire when the
+    /// whole terminal loses focus, and only while tmux knows it has it.)
+    has_focus: bool,
+    /// The tmux prefix key, for hints such as `C-Space t`.
+    prefix: String,
     quit: bool,
 }
 
@@ -181,8 +196,19 @@ impl App {
             last_refresh: None,
             attach_after_exit: None,
             repaint: false,
+            has_focus: true,
+            prefix: String::new(),
             quit: false,
         };
+        app.prefix = app
+            .tmux
+            .run(&["show-options", "-gv", "prefix"])
+            .unwrap_or_else(|_| "prefix".into());
+        if let Some(pane) = app.own_pane.clone() {
+            app.prepare_ui_window(&pane);
+            // Take over a vibe a previous run left in the slot.
+            app.slot = Slot::find(&app.tmux, &pane).ok().flatten();
+        }
         app.refresh();
         Ok(app)
     }
@@ -197,12 +223,13 @@ impl App {
                 self.execute(pending);
                 continue;
             }
-            if event::poll(Duration::from_millis(250))?
-                && let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                self.key(key);
+            if event::poll(Duration::from_millis(250))? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => self.key(key),
+                    _ => {}
+                }
             }
+            self.check_focus();
             if self
                 .last_refresh
                 .is_none_or(|last| last.elapsed() >= REFRESH_INTERVAL)
@@ -211,6 +238,86 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// In the UI session: the UI pane closes when the UI quits, `prefix t`
+    /// focuses it, and every pane in the window is labelled, with the
+    /// focused one marked, so it is always clear where keys go.
+    fn prepare_ui_window(&mut self, pane: &str) {
+        let ui_session = ui_session_name(self.session.info.vibetree.as_str());
+        let in_ui_session = self
+            .tmux
+            .run(&["display-message", "-p", "-t", pane, "#{session_name}"])
+            .is_ok_and(|session| session == ui_session);
+        if !in_ui_session {
+            return;
+        }
+        let config_path = self.session.located.path.to_string_lossy().into_owned();
+        let result = self.tmux.run(&[
+            "set-option",
+            "-p",
+            "-t",
+            pane,
+            "remain-on-exit",
+            "off",
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            pane,
+            "@vibetree_role",
+            "ui",
+            ";",
+            "set-option",
+            "-t",
+            pane,
+            "@vibetree_tree_pane",
+            pane,
+            ";",
+            "set-option",
+            "-t",
+            pane,
+            "@vibetree_config",
+            &config_path,
+            ";",
+            "set-option",
+            "-s",
+            "focus-events",
+            "on",
+            ";",
+            "set-option",
+            "-w",
+            "-t",
+            pane,
+            "pane-border-status",
+            "top",
+            ";",
+            "set-option",
+            "-w",
+            "-t",
+            pane,
+            "pane-active-border-style",
+            "fg=yellow",
+            ";",
+            "set-option",
+            "-w",
+            "-t",
+            pane,
+            "pane-border-format",
+            PANE_BORDER_FORMAT,
+        ]);
+        if let Err(error) = result {
+            self.error(format!("cannot prepare the UI window: {error:#}"));
+        }
+    }
+
+    fn check_focus(&mut self) {
+        if let Some(pane) = &self.own_pane {
+            self.has_focus = self
+                .tmux
+                .run(&["display-message", "-p", "-t", pane, "#{pane_active}"])
+                .map_or(true, |active| active == "1");
+        }
     }
 
     // -- data ----------------------------------------------------------------
@@ -329,6 +436,22 @@ impl App {
         self.message
             .as_ref()
             .map(|(text, is_error, _)| (text.as_str(), *is_error))
+    }
+
+    pub fn has_focus(&self) -> bool {
+        self.has_focus
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// The vibe whose pane is in the slot.
+    pub fn shown_node(&self) -> Option<&VibeNode> {
+        let shown = self.shown_pane()?;
+        self.nodes
+            .iter()
+            .find(|node| node.pane.as_deref() == Some(shown))
     }
 
     pub fn needs_input_count(&self) -> usize {

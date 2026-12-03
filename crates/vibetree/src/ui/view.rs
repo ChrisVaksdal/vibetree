@@ -31,7 +31,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         _ => 1,
     };
     let [header, body, footer] = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(2),
         Constraint::Min(0),
         Constraint::Length(footer_height),
     ])
@@ -62,7 +62,44 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         format!("  attach: {mode}"),
         Style::new().add_modifier(Modifier::DIM),
     ));
-    frame.render_widget(Line::from(spans), area);
+    let [title, focus] = Layout::vertical([Constraint::Length(1); 2]).areas(area);
+    frame.render_widget(Line::from(spans), title);
+    frame.render_widget(focus_line(app), focus);
+}
+
+/// Where typed keys go, and how to get them elsewhere.
+fn focus_line(app: &App) -> Line<'static> {
+    let marker = Style::new()
+        .fg(Color::Black)
+        .bg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    if app.has_focus() {
+        let mut spans = vec![Span::styled(" KEYS GO HERE ", marker)];
+        if let Some(node) = app.selected_node().filter(|node| node.runner.is_some()) {
+            let action = match app.attach_mode() {
+                AttachMode::Swap => "shows it on the left",
+                AttachMode::Switch => "switches to it",
+            };
+            spans.push(Span::raw(format!(
+                " Enter on {}: {action}, keys then go there",
+                display(&node.path)
+            )));
+        }
+        Line::from(spans)
+    } else {
+        let target = app
+            .shown_node()
+            .map_or("another pane".to_owned(), |node| display(&node.path));
+        Line::from(vec![
+            Span::styled(format!(" keys go to {target}.  "), dim),
+            Span::styled(
+                format!("{} t", app.prefix()),
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(": back to the tree", dim),
+        ])
+    }
 }
 
 fn draw_body(frame: &mut Frame, app: &App, area: Rect) {
@@ -145,9 +182,27 @@ fn draw_tree(frame: &mut Frame, app: &App, area: Rect) {
         .map(|node| ListItem::new(row(app, node, hide_stem, now)))
         .collect();
     let mut state = ListState::default().with_selected(app.selected_index());
+    // Without focus the tree dims and the selection is only underlined, so
+    // it does not look like it takes keys.
+    let (border, highlight) = if app.has_focus() {
+        (
+            Style::new().fg(Color::Yellow),
+            Style::new().add_modifier(Modifier::REVERSED),
+        )
+    } else {
+        (
+            Style::new().add_modifier(Modifier::DIM),
+            Style::new().add_modifier(Modifier::UNDERLINED),
+        )
+    };
     let list = List::new(items)
-        .block(Block::new().borders(Borders::ALL).title(" vibes "))
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        .block(
+            Block::new()
+                .borders(Borders::ALL)
+                .border_style(border)
+                .title(" vibes "),
+        )
+        .highlight_style(highlight);
     frame.render_stateful_widget(list, area, &mut state);
 }
 
