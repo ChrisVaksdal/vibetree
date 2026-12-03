@@ -36,6 +36,9 @@ pub struct Pane {
     pub pane_id: String,
     pub dead: bool,
     pub dead_status: Option<i32>,
+    /// Last output in the pane's window, in seconds since the Unix epoch.
+    /// Per window: a companion shell in a split counts too.
+    pub activity: Option<u64>,
 }
 
 /// Where the companion shell goes.
@@ -89,7 +92,7 @@ impl Tmux {
     pub async fn panes(&self) -> Result<Vec<Pane>> {
         // The pane id goes last: it is never empty, so trimming the output
         // cannot drop an empty trailing field.
-        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_id}";
+        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{pane_id}";
         let output = match self.run(["list-panes", "-a", "-F", FORMAT]).await {
             Ok(output) => output,
             Err(error) if is_no_server(&error) => return Ok(Vec::new()),
@@ -99,7 +102,9 @@ impl Tmux {
             .lines()
             .filter_map(|line| {
                 let fields: Vec<&str> = line.split('\t').collect();
-                let [session, vibe_id, role, dead, dead_status, pane_id] = fields.as_slice() else {
+                let [session, vibe_id, role, dead, dead_status, activity, pane_id] =
+                    fields.as_slice()
+                else {
                     return None;
                 };
                 Some(Pane {
@@ -109,6 +114,7 @@ impl Tmux {
                     pane_id: (*pane_id).to_owned(),
                     dead: *dead == "1",
                     dead_status: dead_status.parse().ok(),
+                    activity: activity.parse().ok(),
                 })
             })
             .collect())

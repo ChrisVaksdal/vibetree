@@ -196,7 +196,7 @@ Hook rules, from Claude Code's hook semantics:
 
 Verified against a real session (2.1.335): `SessionStart → UserPromptSubmit → Stop` gives idle, running, idle; a permission prompt gives needs_input within a second.
 
-Known gap: **an interrupt (Esc) fires no hook**, not even `idle_prompt` later. After interrupting a running turn the vibe keeps showing `running` until the next event. After denying a permission prompt it keeps showing `needs_input`, which is accurate: Claude then waits for instructions. A possible fix is a fallback on tmux pane activity: Claude's spinner redraws while it works, so a `running` vibe without pane output for some seconds is not running.
+**An interrupt (Esc) fires no hook**, not even `idle_prompt` later. The fallback is tmux window activity: Claude redraws its screen every second while it works (measured: output every second through a 26 s command), and an idle Claude stays quiet. So a vibe whose last hook said `running` but whose window has had no output for 15 s is shown as `idle`, from the moment it went quiet. After denying a permission prompt the vibe keeps showing `needs_input`, which is accurate: Claude then waits for instructions. Activity is per tmux window, so with a companion shell in a `split`, output in the shell also counts.
 
 Note: with auto mode on (your Claude settings), Claude rarely asks for permission, so `needs_input` mostly comes from questions and elicitations.
 

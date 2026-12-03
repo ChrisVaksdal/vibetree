@@ -24,6 +24,9 @@ use crate::tmux::{CompanionPlacement, NewSession, Pane, ROLE_MAIN, ROLE_SHELL, T
 /// Name of the automatic companion shell child.
 pub const COMPANION_NAME: &str = "shell";
 
+/// A running `claude` without screen output for this long counts as idle.
+const QUIET_AFTER: Duration = Duration::from_secs(15);
+
 /// The supervisor does not restart an `always` vibe more often than this.
 const RESTART_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -74,6 +77,8 @@ struct Live<'a> {
     /// Latest hook status and since when (`claude` runners only).
     hook: Option<(VibeStatus, u64)>,
     runs_claude: bool,
+    /// Current time, for the activity fallback.
+    now: u64,
 }
 
 impl Live<'_> {
@@ -86,11 +91,22 @@ impl Live<'_> {
                 code: pane.dead_status,
             },
             Some(_) => match self.hook {
+                Some((VibeStatus::Running, _)) if self.quiet_since().is_some() => VibeStatus::Idle,
                 Some((status, _)) => status,
                 None if self.runs_claude => VibeStatus::Starting,
                 None => VibeStatus::Running,
             },
         }
+    }
+
+    /// When a `claude` runner went quiet, if it has been quiet for
+    /// [`QUIET_AFTER`]. Claude redraws its screen every second while it
+    /// works, so a "running" vibe that has gone quiet was interrupted (Esc
+    /// fires no hook).
+    fn quiet_since(&self) -> Option<u64> {
+        let activity = self.main?.activity?;
+        (self.runs_claude && self.now.saturating_sub(activity) >= QUIET_AFTER.as_secs())
+            .then_some(activity)
     }
 
     fn is_alive(&self) -> bool {
@@ -318,6 +334,7 @@ impl Daemon {
             runs_claude: self
                 .spec(path)
                 .is_some_and(|spec| spec.runner == Some(Runner::Claude)),
+            now: now(),
             ..Live::default()
         };
         for pane in panes.iter().filter(|pane| pane.vibe_id == id) {
@@ -429,10 +446,15 @@ impl Daemon {
     /// from one, otherwise from when the daemon first saw it.
     fn status_since(&self, path: &VibePath, live: &Live<'_>) -> u64 {
         let status = live.status();
-        if let Some((hook_status, since)) = live.hook
-            && hook_status == status
-        {
-            return since;
+        if let Some((hook_status, since)) = live.hook {
+            if hook_status == status {
+                return since;
+            }
+            if hook_status == VibeStatus::Running
+                && let Some(quiet) = live.quiet_since()
+            {
+                return quiet;
+            }
         }
         let mut observed = self
             .observed
@@ -1228,6 +1250,7 @@ mod tests {
             pane_id: "%1".into(),
             dead,
             dead_status,
+            activity: Some(1000),
         }
     }
 
@@ -1240,6 +1263,7 @@ mod tests {
             shell: None,
             hook,
             runs_claude,
+            now: 1005,
         };
         let waiting = Some((VibeStatus::NeedsInput, 5));
 
@@ -1261,6 +1285,25 @@ mod tests {
             VibeStatus::Running
         );
         assert!(live(Some(&alive), waiting, true).is_alive());
+
+        // Running, but the screen has been quiet: interrupted.
+        let working = Some((VibeStatus::Running, 900));
+        assert_eq!(
+            live(Some(&alive), working, true).status(),
+            VibeStatus::Running
+        );
+        let quiet = Live {
+            now: 1000 + QUIET_AFTER.as_secs(),
+            ..live(Some(&alive), working, true)
+        };
+        assert_eq!(quiet.status(), VibeStatus::Idle);
+        assert_eq!(quiet.quiet_since(), Some(1000));
+        // Only running is second-guessed, and only for claude.
+        let asking = Live {
+            hook: waiting,
+            ..quiet
+        };
+        assert_eq!(asking.status(), VibeStatus::NeedsInput);
         assert!(!live(Some(&dead), None, true).is_alive());
     }
 
