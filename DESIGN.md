@@ -231,18 +231,46 @@ Claude Code flags used (verified against 2.1.335):
 
 ### 3.5 Orchestration through MCP
 
-The daemon exposes an MCP server. Any `claude` vibe can be given it: the stem, a team lead, a task, or none.
+A `claude` vibe becomes an orchestrator by declaring what it controls:
+
+```toml
+[stem]
+runner = "claude"
+orchestrates = ["/"]                          # the whole tree
+
+[[vibe]]
+name = "router"
+runner = "claude"
+orchestrates = ["experts", "housekeeping"]    # only these subtrees
+```
+
+Such a vibe is started with `--mcp-config` for `vibetree mcp`, a stdio MCP server that forwards each tool call to the daemon as a request on the vibe's behalf (`Request::As`). The daemon checks it against the scope:
+
+- Reading (the tree, screens) is allowed everywhere.
+- Acting (start, stop, message, remove) only inside the declared subtrees, and never on the caller itself or the vibes above it, which would end its own session.
+- Spawning only under a parent inside the scope.
+- Never: force-removing unsaved work (only a person, from the TUI or CLI), adopting worktrees, stopping the daemon.
+
+The scope is a guardrail, not a security boundary: an agent with a shell can run the `vibetree` CLI.
 
 | Tool | Purpose |
 |---|---|
-| `spawn_vibe(parent, name, repository?, branch?, base?, prompt?)` | Spawn a vibe from the nearest template (see 3.7) |
-| `start_vibe(vibe)` | Start the runner of a dormant vibe |
-| `list_vibes(scope?)` | Subtree with statuses |
-| `get_status(vibe)` / `get_summary(vibe)` | State and the latest summary |
-| `send_message(vibe, text)` | Send input to a vibe (`tmux send-keys`) |
-| `stop_vibe(vibe)` | Stop the runner. The worktree stays |
-| `list_worktrees(repository?)` | Worktrees with their cleanup tags (see 3.8) |
-| `remove_worktree(vibe, force?)` | Remove a stopped vibe's worktree and, if it is merged, its branch |
+| `list_vibes(scope?)` | The tree: runner, status and for how long, repository and branch, worktree tag, role description |
+| `get_status(vibe, lines?)` | One vibe plus the latest lines of its screen (its answer, or its question) |
+| `spawn_vibe(parent, name, repository?, branch?, base?, prompt?)` | Spawn from the nearest template (3.7) |
+| `start_vibe(vibe)` / `stop_vibe(vibe)` | Start a runner; stop it, keeping the worktree |
+| `send_message(vibe, text)` | Paste text and press Enter. Refused while the vibe starts or waits for a person |
+| `wait_for_vibes(vibes, until?, timeout_seconds?)` | Block until any (or all) stop working: idle, needs input, exited. Replaces polling |
+| `list_worktrees(repository?)` | Worktrees with their cleanup tags (3.8) |
+| `remove_worktree(vibe)` | Remove a spawned vibe and its worktree; refused when work would be lost |
+
+The read-only tools are pre-allowed (`--allowedTools`); the others go through the vibe's own permission mode. `get_summary` waits for summaries (v1); until then `get_status` returns the screen.
+
+**Briefing.** On connect, the MCP server's `instructions` tell the agent who it is, what it may control, the roles below it with their descriptions and templates, the repositories, and how to work (list first, delegate with self-contained prompts, wait instead of polling, report vibes that need input to the person, never edit the config). It describes roles, not statuses, so it does not go stale. A `prompt_file` adds to it as the first message.
+
+**Sending safely.** `send_message` pastes (bracketed, so several lines stay one message) and then presses Enter. It is refused while the vibe needs input: Enter would answer a permission prompt, or the folder trust dialog, whose default is "No, exit". It is refused while the vibe is still starting for the same reason. After sending, the daemon marks the vibe as running, so a waiting orchestrator does not see the old idle status before Claude's first hook arrives.
+
+**Dialogs before the session starts.** A worker in a repository Claude Code has not been told to trust stops at the folder trust dialog, and no hook fires until someone answers. A `claude` vibe with no hook yet and a still screen for 15 s therefore shows as needs input. Trust covers a whole repository, worktrees included, so answering once per repository is enough.
 
 Delegation is ordinary tool calls. Without an orchestrator, you do the same things from the TUI or CLI.
 
@@ -449,6 +477,7 @@ Vibe fields:
 | `prompt` / `prompt_file` | First message to a `claude` runner |
 | `arguments` | Extra command-line arguments for the runner |
 | `companion_shell` | Override for this vibe |
+| `orchestrates` | Subtrees a `claude` vibe may control through MCP (3.5); `"/"` is the whole tree |
 | `template` | How spawned children are made: `runner`, `command`, `repository` or `repositories` (allowed set), `worktree` (default `true`), `branch_prefix` (default `agent/`), `isolate`, `prompt_file`, `arguments`, `companion_shell` |
 
 Global user config (`~/.config/vibetree/config.toml`): keybindings, theme, known remote hosts, default Claude flags.
@@ -496,7 +525,7 @@ No clock widget. The terminal already shows the time.
 - [x] M1. Daemon: socket, state store, declared vibes from config, `spawn` and `adopt` from templates, the `claude`, `shell` and `command` runners in tmux, companion shells, git worktrees (relative paths, inside the repo), recovery after restart, `start = "always"` supervision, config reload, `vibetree init` and `vibetree repo add`. Container environments are resolved but not used yet: everything runs on the host until v1.
 - [x] M2. `vibetree hook`: hook-driven statuses for `claude` vibes, with the time each status began; process status for other runners; `ls` with group summaries and colors.
 - [x] M3. TUI: tree, capture-pane previews, pin, needs-input badges, worktree tags and manual removal. Both attach modes prototyped; swap chosen (3.2).
-- [ ] M4. MCP server (3.5) and a stem orchestrator.
+- [x] M4. MCP server (3.5) and a stem orchestrator: `orchestrates` scopes, `vibetree mcp`, the briefing, safe sending, `wait_for_vibes`.
 
 ### v1
 

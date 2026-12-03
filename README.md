@@ -8,7 +8,7 @@ A terminal-based orchestrator for Claude Code agents: one tree of agents, shells
 
 ## Status
 
-v0 in progress: config, daemon, CLI, hook-driven statuses and the TUI work (M0 to M3). The MCP server (M4) is next. Containers are not used yet: everything runs on the host.
+v0 is complete: config, daemon, CLI, hook-driven statuses, the TUI and orchestration through MCP (M0 to M4). Containers are not used yet: everything runs on the host.
 
 ## Build
 
@@ -58,6 +58,18 @@ Vibe paths look like `experts/web-expert`; `/` is the stem. The daemon starts on
 `Enter` opens a vibe on the left, next to the tree, and your keys go to it. `Ctrl+Shift+Right` brings them back to the tree, `Ctrl+Shift+Left` goes into the open vibe again. These need no prefix and do nothing outside the UI window, so `Ctrl+arrows` keep jumping by word in Claude and the shell. The UI always says where your keys go: the tree's header line, a yellow `KEYS GO HERE` on the focused pane's title, and a dimmed tree when it does not have them.
 
 From a vibe's own session, `prefix t` goes to the UI and `prefix T` opens the tree as a popup; the status line shows how many vibes need input. On VibeTree's server these replace tmux's defaults for those keys (clock mode and pane title). If you run VibeTree inside your own tmux with the same prefix, the outer tmux takes them; run it in its own terminal instead (see below).
+
+### An orchestrator
+
+Give a `claude` vibe MCP tools to spawn, steer and wait for other vibes:
+
+```toml
+[stem]
+runner = "claude"
+orchestrates = ["/"]       # or only some subtrees, such as ["work-force"]
+```
+
+Start it (`Enter` on the stem in the UI, or `vibetree start /`) and talk to it. It learns the tree, the roles and their templates from the MCP server, delegates with `spawn_vibe`, and waits with `wait_for_vibes`. It cannot force-remove unsaved work or answer a vibe's permission prompts; those stay with you, and the needs-input badge shows them. See DESIGN.md 3.5.
 
 ### Desktop launcher (kitty)
 

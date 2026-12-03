@@ -80,7 +80,10 @@ pub fn init(directory: Option<PathBuf>, name: Option<Name>) -> Result<()> {
     text.push_str(&format!(
         "\n# Spawn task vibes with: vibetree spawn work-force <name> [--repo <repository>]\n\
          [[vibe]]\nname = \"work-force\"\ndescription = \"Agents working on tasks\"\n\
-         template = {{ runner = \"claude\"{} }}\n",
+         template = {{ runner = \"claude\"{} }}\n\n\
+         # An orchestrator: a claude vibe at the stem that spawns and steers vibes\n\
+         # through VibeTree's MCP tools. Uncomment to use it.\n\
+         # [stem]\n# runner = \"claude\"\n# orchestrates = [\"/\"]\n",
         if repositories.is_empty() {
             String::new()
         } else {
