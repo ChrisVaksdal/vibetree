@@ -117,7 +117,7 @@ Libraries: `ratatui` + `crossterm` (TUI), `tokio` (async), `serde` + `toml` (con
 
 - VibeTree runs **its own tmux server** (`tmux -L vibetree`), so its sessions do not mix with yours and it can set server options freely. Your `~/.tmux.conf` still applies.
 - Each vibe with a runner has its own detached tmux session. Group vibes have none. Sessions survive daemon restarts, closed terminals and dropped SSH connections.
-- The session name (`vt-<vibetree>-<path>`) is for display only. Names may contain `-`, so it cannot be parsed back. Each pane carries the full vibe id in the pane option `@vibetree_id` and its role in `@vibetree_role` (`main` or `shell`); the session carries `@vibetree_session_id`, the vibe it is home to. Pane options travel with a pane, so a pane the UI swaps into its own window still belongs to its vibe, and stopping the vibe kills it there. Recovery reads those. Panes are addressed by id, never by window index, because `base-index` varies.
+- The session name (`vt-<vibetree>-<path>`) is for display only. Names may contain `-`, so it cannot be parsed back. Each pane carries the full vibe id in the pane option `@vibetree_id` and its role in `@vibetree_role` (`main` or `shell`), and where its process was started in `@vibetree_environment` (`host` or `container`); the session carries `@vibetree_session_id`, the vibe it is home to. Pane options travel with a pane, so a pane the UI swaps into its own window still belongs to its vibe, and stopping the vibe kills it there. Recovery reads those. Panes are addressed by id, never by window index, because `base-index` varies.
 - `remain-on-exit` is on, so an exited runner keeps its pane, its last output and its exit status until it is started again.
 - **Companion shell** (see 2.3) for `claude` vibes in a repo:
   - Placement is configurable: `window` (a second tab in the same session, the default), `split` (beside the agent) or `none`.
@@ -354,6 +354,8 @@ The daemon never waits for a container. A container vibe's pane runs `vibetree c
 4. replaces itself with `devcontainer exec`, which applies `remoteUser` and `remoteEnv`, changes to the vibe's directory, and runs the command, or a login shell when there is none.
 
 `devcontainer exec` gives the program a real terminal, follows tmux resizes and passes the exit status back, so an exited runner looks the same as on the host.
+
+Where a vibe runs is decided once, when it starts. Its panes record it (`@vibetree_environment`), and everything about a running vibe goes by that record, not by the config: the container marker in the tree and in `list_vibes`, and whether the daemon opens the bridge socket after a restart. A vibe started on the host whose repository then moves to a container keeps running on the host, shown as such, until it restarts; the same holds the other way round. A vibe without a process shows where it would start now. Panes from versions before the record count as container panes when their start command is `vibetree container-exec`.
 
 #### Worktrees
 

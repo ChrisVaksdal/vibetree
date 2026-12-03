@@ -162,7 +162,9 @@ pub struct VibeNode {
     pub worktree_tag: Option<WorktreeTag>,
     /// Whether the daemon keeps this vibe running.
     pub always: bool,
-    /// Runs in a container rather than on the host.
+    /// Runs in a container rather than on the host: where its current
+    /// process was started, even if the config has moved its repository
+    /// since. Without a process, where it would start now.
     #[serde(default)]
     pub container: bool,
 }
