@@ -8,7 +8,7 @@ A terminal-based orchestrator for Claude Code agents: one tree of agents, shells
 
 ## Status
 
-v0 in progress: config, daemon and CLI work (M0, M1). Hook-driven statuses (M2), the TUI (M3) and the MCP server (M4) are next. Containers are not used yet: everything runs on the host.
+v0 in progress: config, daemon, CLI and hook-driven statuses work (M0 to M2). The TUI (M3) and the MCP server (M4) are next. Containers are not used yet: everything runs on the host.
 
 ## Build
 

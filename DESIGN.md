@@ -172,19 +172,35 @@ Group vibes have no status of their own. The tree shows an aggregate of their ch
 - `VIBETREE_VIBE_ID`
 - `VIBETREE_SOCKET` (bind-mounted into containers)
 
-Each hook runs `vibetree hook <event>`, which reads the hook JSON from stdin and forwards it to the daemon.
+Each hook runs `vibetree hook`, which reads the hook JSON from stdin, keeps only the fields the daemon uses (event name, session id, transcript path, notification type) and forwards them over the socket. The status and when it began are kept in daemon state, so they survive a daemon restart.
+
+**tmux decides whether a runner lives; hooks refine what a living `claude` is doing.** A dead pane is `exited` and a missing session is `dormant`, whatever the last hook said. A living `claude` with no hook yet is `starting`.
 
 | Hook | Status |
 |---|---|
-| `UserPromptSubmit`, `PreToolUse` | running |
-| `Notification` (permission or input) | needs_input |
-| `Stop` | idle |
-| `SubagentStop` | updates the summary |
-| tmux session gone | exited |
+| `SessionStart`, `Stop`, `StopFailure` | idle |
+| `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionDenied` | running |
+| `PermissionRequest`, `Elicitation` | needs_input |
+| `Notification` with `permission_prompt`, `elicitation_dialog`, `elicitation_url_dialog`, `agent_needs_input` | needs_input |
+| `Notification` with `idle_prompt` | idle |
+| others | no change |
 
-The hook must never block or fail the agent. If the daemon is unreachable it exits 0 at once.
+`PermissionRequest` fires the moment a permission prompt is shown. The `permission_prompt` notification only follows about six seconds later, so it is a fallback.
 
-**`command` and `shell` vibes** get process status from tmux (`pane_dead`, `pane_dead_status`). Until M2, `claude` vibes do too (running, or exited).
+Hook rules, from Claude Code's hook semantics:
+
+- Print nothing on stdout: for `SessionStart` and `UserPromptSubmit` it is added to Claude's context.
+- Always exit 0: exit 2 would block a tool call or a prompt, and on `Stop` it would keep the session running.
+- Never wait long: the agent is blocked while a hook runs. `vibetree hook` gives up after 1.5 s; if the daemon is unreachable it exits at once.
+- Hooks are passed with `--settings` and add to the user's own hooks, which keep working.
+
+Verified against a real session (2.1.335): `SessionStart → UserPromptSubmit → Stop` gives idle, running, idle; a permission prompt gives needs_input within a second.
+
+Known gap: **an interrupt (Esc) fires no hook**, not even `idle_prompt` later. After interrupting a running turn the vibe keeps showing `running` until the next event. After denying a permission prompt it keeps showing `needs_input`, which is accurate: Claude then waits for instructions. A possible fix is a fallback on tmux pane activity: Claude's spinner redraws while it works, so a `running` vibe without pane output for some seconds is not running.
+
+Note: with auto mode on (your Claude settings), Claude rarely asks for permission, so `needs_input` mostly comes from questions and elicitations.
+
+**`command` and `shell` vibes** get process status from tmux (`pane_dead`, `pane_dead_status`).
 
 Claude Code flags used (verified against 2.1.335):
 
@@ -460,7 +476,7 @@ No clock widget. The terminal already shows the time.
 
 - [x] M0. Cargo workspace, core types (names, vibe ids, runners, statuses), config loading and validation of repos and the vibe tree (`vibetree config check`).
 - [x] M1. Daemon: socket, state store, declared vibes from config, `spawn` and `adopt` from templates, the `claude`, `shell` and `command` runners in tmux, companion shells, git worktrees (relative paths, inside the repo), recovery after restart, `start = "always"` supervision, config reload, `vibetree init` and `vibetree repo add`. Container environments are resolved but not used yet: everything runs on the host until v1.
-- [ ] M2. `vibetree hook` and event bus: hook-driven statuses, process status for other runners.
+- [x] M2. `vibetree hook`: hook-driven statuses for `claude` vibes, with the time each status began; process status for other runners; `ls` with group summaries and colors.
 - [ ] M3. TUI: tree, capture-pane previews, pin, needs-input badges, worktree tags and manual removal. Prototype both attach modes (swap-pane and switch-client plus popup tree), then pick one and record why.
 - [ ] M4. MCP server (3.5) and a stem orchestrator.
 
