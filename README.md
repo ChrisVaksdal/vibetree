@@ -8,7 +8,9 @@ A terminal-based orchestrator for Claude Code agents: one tree of agents, shells
 
 ## Status
 
-v0 is complete: config, daemon, CLI, hook-driven statuses, the TUI and orchestration through MCP (M0 to M4). Containers are not used yet: everything runs on the host.
+v0 is complete: config, daemon, CLI, hook-driven statuses, the TUI and orchestration through MCP (M0 to M4). v1 has started with containers: a repository with a devcontainer runs its vibes in it (DESIGN.md 3.8).
+
+Containers need the `devcontainer` CLI (`npm install -g @devcontainers/cli`), and the devcontainer must mount `~/.claude`. Set `environment = "host"` on a repository to keep its vibes on the host.
 
 ## Build
 

@@ -122,7 +122,7 @@ Libraries: `ratatui` + `crossterm` (TUI), `tokio` (async), `serde` + `toml` (con
 - **Companion shell** (see 2.3) for `claude` vibes in a repo:
   - Placement is configurable: `window` (a second tab in the same session, the default), `split` (beside the agent) or `none`.
   - By default it runs **on the host**, even when the agent runs in a container. That is where git credentials, SSH keys and tools that devcontainers often lack are available.
-  - A container shell in the same directory opens on demand (key `e`), as a separate window created on first use.
+  - `companion_shell = { environment = "container" }` puts it in the vibe's container instead. A container shell on demand from the TUI (key `e`) is not built yet.
 - The UI runs in a tmux session `vtui-<vibetree>` (vibe sessions start with `vt-`, so the two never collide). `vibetree` with no command opens it, starting it when needed. The ratatui app runs on the right.
 - Previews come from `tmux capture-pane -p`, refreshed every second.
 - Every vibe session gets `prefix t` (back to the UI session), `prefix T` (the tree as a popup) and a needs-input badge in its status line, which the daemon publishes as the global option `@vibetree_badge_<vibetree>`. The keys are server-wide bindings that read session options, so they do nothing outside vibe sessions.
@@ -183,7 +183,7 @@ Group vibes have no status of their own. The tree shows an aggregate of their ch
 **`claude` vibes** report through Claude Code hooks. Each is started with generated settings that install hooks, plus environment variables:
 
 - `VIBETREE_VIBE_ID`
-- `VIBETREE_SOCKET` (bind-mounted into containers)
+- `VIBETREE_SOCKET` (in a container: the bridge socket, see 3.8)
 
 Each hook runs `vibetree hook`, which reads the hook JSON from stdin, keeps only the fields the daemon uses (event name, session id, transcript path, notification type) and forwards them over the socket. The status and when it began are kept in daemon state, so they survive a daemon restart.
 
@@ -331,16 +331,27 @@ In the CLI, vibe paths are written like `work-force/layout-42`, and `/` is the s
 
 Per repository, the first match wins:
 
-1. Explicit config in `vibetree.toml` (`environment = "host"`, a compose service, an image, or a specific devcontainer file).
+1. Explicit config in `vibetree.toml` (`environment = "host"`, an image, or a specific devcontainer file). A compose service is accepted by the config but not run yet: describe it in a devcontainer.json (`dockerComposeFile`, `service`) instead.
 2. The repo's `.devcontainer/devcontainer.json` (or `.devcontainer.json`), if one exists.
 3. The host.
 
-Devcontainers are driven with the `devcontainer` CLI (`devcontainer up`, `devcontainer exec`), so the repo's own lifecycle hooks, features and mounts keep working.
+Devcontainers are driven with the `devcontainer` CLI (`devcontainer up`, `devcontainer exec`), so the repo's own lifecycle hooks, features and mounts keep working. An image environment gets a generated devcontainer.json (the image, the Claude folder mounted at `/vibetree/claude` with `CLAUDE_CONFIG_DIR` pointing there, and the configured devices) passed with `--override-config`.
 
-- Default: **one container per repository**, shared by every vibe that runs in that repo.
-- A template can opt its spawned vibes into their own container (`isolate = true`) when they need their own ports or services.
-- Shared caches are named volumes mounted into every container (npm/pnpm, cargo, pip, ccache, ...).
-- Firmware work: device passthrough (`/dev/ttyACM*`, USB probes) is configured per repository. Hardware attached to one machine is a main reason to run part of a tree on a remote host.
+- Default: **one container per repository**, shared by every vibe that runs in that repo. It is the container `devcontainer` itself picks for the repository (by its `devcontainer.local_folder` label), so VS Code and VibeTree share it.
+- A template can opt its spawned vibes into their own container (`isolate = true`) when they need their own ports or services. Such a container carries only the label `vibetree.vibe=<vibe id>`, so VS Code never picks it, and it is removed with its vibe.
+- Shared caches are named volumes (`vibetree-cache-<name>`) passed as `--mount`. Like every mount, they apply when a container is created, not to one that exists already.
+- Firmware work: device passthrough (`/dev/ttyACM*`, USB probes) is configured per repository for image environments. A devcontainer declares its own devices in `runArgs`. Hardware attached to one machine is a main reason to run part of a tree on a remote host.
+
+#### Running a vibe in a container
+
+The daemon never waits for a container. A container vibe's pane runs `vibetree container-exec <plan>` on the host, where the plan (`ContainerPlan`) holds the workspace, the devcontainer config, labels, mounts, the vibe's directory and environment, and its command in host paths. In the pane, it:
+
+1. runs `devcontainer up`, whose log stays visible in the pane (a first build can take minutes). A failing lifecycle command (`postCreateCommand`, `postAttachCommand`) is shown as a warning, since the container still runs;
+2. reads the container's bind mounts (`docker inspect`) to map host paths to container paths, and refuses a container that does not mount the Claude folder;
+3. checks that the bridge's `vibetree` runs in the container, and warns if it does not;
+4. replaces itself with `devcontainer exec`, which applies `remoteUser` and `remoteEnv`, changes to the vibe's directory, and runs the command, or a login shell when there is none.
+
+`devcontainer exec` gives the program a real terminal, follows tmux resizes and passes the exit status back, so an exited runner looks the same as on the host.
 
 #### Worktrees
 
@@ -354,11 +365,17 @@ Devcontainers are driven with the `devcontainer` CLI (`devcontainer up`, `devcon
 
 Agents in containers use your host `~/.claude`, bind-mounted read-write. Login, credentials, settings, memory and transcripts are then shared with the host, which is how you work today.
 
-What VibeTree adds:
+A devcontainer must mount it itself (`"mounts": ["source=${localEnv:HOME}/.claude,target=/home/<user>/.claude,type=bind"]`, usually with `CLAUDE_CONFIG_DIR` in `remoteEnv`). VibeTree cannot add a mount to a container that exists, and an existing container is exactly the one it should share with VS Code.
 
-- The mount itself, if the devcontainer does not already have it. The target path is the container user's home (`/home/vscode/.claude`, `/root/.claude`, ...), plus `~/.claude.json` if it exists.
-- A path map from container to host, so the daemon can read the transcript paths that hooks report.
-- The `vibetree` binary (static musl build) and the daemon socket directory, both bind-mounted, so hooks work in the container.
+**The bridge.** Hooks and the MCP server run inside the container and need `vibetree` and the daemon's socket. Both go into `~/.claude/vibetree/`, which the container already mounts, so no extra mount is needed:
+
+- `bin/vibetree`: a copy of the host's `vibetree` (or `VIBETREE_CONTAINER_EXECUTABLE`), refreshed when it changes. A static musl build runs in any container; a glibc build runs where the container's C library is at least as new as the one it needs (today's build needs 2.39, which Ubuntu 24.04 has).
+- `run/<vibetree>.sock`: a second listening socket of the daemon, opened when a container vibe first needs it and again on daemon start if any repository uses a container. It speaks the same protocol. The container user must have the host user's UID (`updateRemoteUserUID`, the default).
+
+What else VibeTree does:
+
+- `vibetree container-exec` rewrites the host Claude folder to its container path in the command and environment: hook commands, the MCP config and `VIBETREE_SOCKET` all point into the bridge.
+- Hooks report container paths for transcripts. The daemon rebases them onto the host Claude folder from `projects/` on.
 - Hooks and the MCP config are passed per session with CLI flags, never written to the shared `~/.claude/settings.json`, so sessions you start outside VibeTree are unaffected.
 
 Caveat: transcripts of container sessions are stored under the container's working directory (for example `projects/-workspaces-orbit-web`), not the host path. That is harmless, but `claude --resume` sees them only from the same path.
@@ -378,7 +395,7 @@ The daemon computes tags at most every 15 s per vibe, since the UI asks every se
 
 Removal is manual: from the TUI (`X`, with confirmation), or by an orchestrating vibe through `remove_worktree`. A `dirty` worktree is refused unless `force` is set, and the TUI shows what would be lost. Removing the worktree of a spawned vibe also removes the vibe from the tree.
 
-Containers come in v1. v0 runs everything on the host.
+Shared containers are never removed by VibeTree. A vibe's own container (`isolate`) is removed together with the vibe.
 
 ### 3.9 Remote hosts
 
@@ -529,7 +546,8 @@ No clock widget. The terminal already shows the time.
 
 ### v1
 
-- [ ] Containers: environment resolution, the devcontainer CLI, one container per repository, `isolate`, shared caches, device passthrough, shared `~/.claude` with the path map, container shell (`e`).
+- [x] Containers: environment resolution, the devcontainer CLI, one container per repository, `isolate`, shared caches, devices for image environments, shared `~/.claude` with the bridge and the path map, companion shells in the container.
+- [ ] Containers, rest: compose environments, the container shell on demand (`e`), `vibetree container ls` and removal from the TUI.
 - [ ] Event-driven Haiku summaries.
 - [ ] Widgets: git, system, selected vibe, scratch.
 - [ ] Remote: `vibetree proxy` and `vibetree connect`.
