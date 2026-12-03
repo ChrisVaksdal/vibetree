@@ -295,6 +295,45 @@ impl Tmux {
         }
     }
 
+    /// Pastes text into a pane as one paste (bracketed when the program
+    /// asked for it), so several lines arrive as one message.
+    pub async fn paste(&self, pane_id: &str, text: &str) -> Result<()> {
+        self.run([
+            "set-buffer",
+            "-b",
+            "vibetree-send",
+            "--",
+            text,
+            ";",
+            "paste-buffer",
+            "-p",
+            "-d",
+            "-b",
+            "vibetree-send",
+            "-t",
+            pane_id,
+        ])
+        .await
+        .map(drop)
+    }
+
+    pub async fn press_enter(&self, pane_id: &str) -> Result<()> {
+        self.run(["send-keys", "-t", pane_id, "Enter"])
+            .await
+            .map(drop)
+    }
+
+    /// The last `lines` lines of a pane, scrollback included, without
+    /// trailing blank lines.
+    pub async fn capture_tail(&self, pane_id: &str, lines: usize) -> Result<String> {
+        let start = format!("-{lines}");
+        let text = self
+            .run(["capture-pane", "-p", "-J", "-S", &start, "-t", pane_id])
+            .await?;
+        let all: Vec<&str> = text.trim_end().lines().collect();
+        Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+    }
+
     pub async fn capture(&self, pane_id: &str) -> Result<String> {
         self.run(["capture-pane", "-p", "-t", pane_id]).await
     }

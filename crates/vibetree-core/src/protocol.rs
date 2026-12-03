@@ -35,6 +35,26 @@ pub enum Request {
     Shutdown,
     /// A Claude Code hook fired in a vibe (sent by `vibetree hook`).
     Event(HookEvent),
+    /// Types text into a vibe and presses Enter. Refused while the vibe
+    /// waits for a permission answer, which is for a person to give.
+    Send {
+        vibe: VibePath,
+        text: String,
+    },
+    /// The last lines of a vibe's screen.
+    Screen {
+        vibe: VibePath,
+        lines: usize,
+    },
+    /// What an orchestrating vibe needs to know about the tree (its MCP
+    /// server's instructions).
+    Briefing,
+    /// A request made by an orchestrating vibe through its MCP server. The
+    /// daemon checks it against the vibe's `orchestrates` (DESIGN.md 3.5).
+    As {
+        caller: VibePath,
+        request: Box<Request>,
+    },
 }
 
 /// The parts of a Claude Code hook payload the daemon uses. The hook
@@ -83,6 +103,9 @@ pub enum Response {
     Done {
         /// What happened, for the user.
         note: Option<String>,
+    },
+    Text {
+        text: String,
     },
     Error {
         message: String,
@@ -167,6 +190,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json, r#"{"method":"stop","vibe":""}"#);
+
+        let request = Request::As {
+            caller: "router".parse().unwrap(),
+            request: Box::new(Request::Send {
+                vibe: "experts/web".parse().unwrap(),
+                text: "Which CSS framework?".into(),
+            }),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.starts_with(r#"{"method":"as","caller":"router","request":{"method":"send""#));
+        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
     }
 
     #[test]

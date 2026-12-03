@@ -138,6 +138,27 @@ pub async fn dispatch(daemon: &mut Daemon, request: Request) -> Response {
         Request::Shutdown => Ok(Response::Done {
             note: Some("daemon stopping; vibe sessions keep running".into()),
         }),
+        Request::Send { vibe, text } => daemon.send(&vibe, &text).await.map(Response::Vibe),
+        Request::Screen { vibe, lines } => daemon
+            .screen(&vibe, lines)
+            .await
+            .map(|text| Response::Text { text }),
+        Request::Briefing => Err(anyhow::anyhow!(
+            "a briefing is for an orchestrating vibe; ask through its MCP server"
+        )),
+        Request::As { caller, request } => {
+            if let Err(error) = daemon.authorize(&caller, &request) {
+                return Response::Error {
+                    message: format!("{error:#}"),
+                };
+            }
+            match *request {
+                Request::Briefing => Ok(Response::Text {
+                    text: daemon.briefing(&caller),
+                }),
+                request => return Box::pin(dispatch(daemon, request)).await,
+            }
+        }
     };
     result.unwrap_or_else(|error| Response::Error {
         message: format!("{error:#}"),

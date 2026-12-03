@@ -28,6 +28,11 @@ impl Client {
         }
     }
 
+    /// A client for a known socket, such as `VIBETREE_SOCKET` inside a vibe.
+    pub fn at(socket: PathBuf) -> Self {
+        Self { socket }
+    }
+
     /// Sends one request. Fails if no daemon is listening.
     pub fn request(&self, request: &Request) -> Result<Response> {
         let mut stream = UnixStream::connect(&self.socket)

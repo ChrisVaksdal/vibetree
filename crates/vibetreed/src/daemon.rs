@@ -19,6 +19,8 @@ use vibetree_core::{
     Name, Runner, VibeId, VibePath, VibeStatus, WorktreeTag, name, ui_session_name,
 };
 
+mod orchestration;
+
 use crate::git;
 use crate::state::{STATE_FILE_NAME, SpawnedSpec, State, VibeRecord, now};
 use crate::tmux::{CompanionPlacement, NewSession, Pane, ROLE_MAIN, ROLE_SHELL, Tmux};
@@ -76,6 +78,8 @@ struct Spec {
     arguments: Vec<String>,
     companion_shell: ShellLocation,
     worktree: Option<Worktree>,
+    /// Subtrees it may control through MCP (declared vibes only).
+    orchestrates: Vec<VibePath>,
 }
 
 /// Live facts about one vibe: its tmux panes, and the latest hook status.
@@ -104,6 +108,9 @@ impl Live<'_> {
             Some(_) => match self.hook {
                 Some((VibeStatus::Running, _)) if self.quiet_since().is_some() => VibeStatus::Idle,
                 Some((status, _)) => status,
+                // No hook yet and a still screen: Claude waits on a dialog
+                // before the session starts (folder trust, login).
+                None if self.runs_claude && self.quiet_since().is_some() => VibeStatus::NeedsInput,
                 None if self.runs_claude => VibeStatus::Starting,
                 None => VibeStatus::Running,
             },
@@ -260,6 +267,7 @@ impl Daemon {
                     .companion_shell(vibe.companion_shell, repository)
                     .location,
                 worktree: record.and_then(|record| record.worktree.clone()),
+                orchestrates: vibe.orchestrates.clone(),
             });
         }
         let record = record?;
@@ -276,6 +284,7 @@ impl Daemon {
             arguments: spawned.arguments.clone(),
             companion_shell: spawned.companion_shell,
             worktree: record.worktree.clone(),
+            orchestrates: Vec::new(),
         })
     }
 
@@ -884,6 +893,21 @@ impl Daemon {
                 } else {
                     command.extend(["--session-id".to_owned(), session]);
                 }
+                // These two take several values each, so they go before
+                // flags that take one: the prompt must not end up in them.
+                if !spec.orchestrates.is_empty() {
+                    let id = self.vibe_id(&spec.path);
+                    command.extend([
+                        "--mcp-config".to_owned(),
+                        mcp_config(&id, &self.socket_path),
+                        "--allowedTools".to_owned(),
+                        READ_ONLY_TOOLS
+                            .iter()
+                            .map(|tool| format!("mcp__vibetree__{tool}"))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    ]);
+                }
                 command.extend(["--name".to_owned(), display_name]);
                 command.extend(["--settings".to_owned(), hook_settings()]);
                 command.extend(spec.arguments.iter().cloned());
@@ -1446,6 +1470,34 @@ fn owner(pane: &Pane) -> &str {
     }
 }
 
+/// MCP tools that only read, allowed without a permission prompt. Tools
+/// that change something go through the vibe's own permission mode.
+pub const READ_ONLY_TOOLS: [&str; 4] = [
+    "list_vibes",
+    "get_status",
+    "list_worktrees",
+    "wait_for_vibes",
+];
+
+/// `--mcp-config` JSON for an orchestrating vibe: `vibetree mcp`, told who
+/// it serves and where the daemon is.
+pub fn mcp_config(vibe_id: &str, socket: &Path) -> String {
+    serde_json::json!({
+        "mcpServers": {
+            "vibetree": {
+                "type": "stdio",
+                "command": vibetree_executable(),
+                "args": ["mcp"],
+                "env": {
+                    "VIBETREE_VIBE_ID": vibe_id,
+                    "VIBETREE_SOCKET": socket,
+                },
+            }
+        }
+    })
+    .to_string()
+}
+
 /// Single-quotes a string for `sh -c`.
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
@@ -1612,6 +1664,12 @@ mod tests {
         };
         assert_eq!(asking.status(), VibeStatus::NeedsInput);
         assert!(!live(Some(&dead), None, true).is_alive());
+        // No hook yet: starting, until a still screen says a dialog is up.
+        let stuck = Live {
+            hook: None,
+            ..quiet
+        };
+        assert_eq!(stuck.status(), VibeStatus::NeedsInput);
     }
 
     #[test]

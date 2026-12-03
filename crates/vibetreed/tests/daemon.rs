@@ -71,6 +71,10 @@ runner = "claude"
 "#;
 
 fn fixture(name: &str) -> Fixture {
+    fixture_with(name, CONFIG)
+}
+
+fn fixture_with(name: &str, config: &str) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let repository = directory.path().join("web");
     std::fs::create_dir(&repository).unwrap();
@@ -79,7 +83,7 @@ fn fixture(name: &str) -> Fixture {
         &repository,
         &["commit", "-q", "--allow-empty", "-m", "init"],
     );
-    std::fs::write(directory.path().join("vibetree.toml"), CONFIG).unwrap();
+    std::fs::write(directory.path().join("vibetree.toml"), config).unwrap();
     let locations = Locations {
         runtime: directory.path().join("run"),
         state: directory.path().join("state"),
@@ -513,4 +517,126 @@ async fn tags_sessions_from_older_versions_before_the_ui_borrows_them() {
     let console = find(&daemon, "console").await;
     assert_eq!(console.status, Some(VibeStatus::Running));
     assert_eq!(console.tmux_session.as_deref(), Some("vt-test-console"));
+}
+
+const ORCHESTRATED: &str = r#"
+[vibetree]
+name = "test"
+root = "."
+
+[[repository]]
+name = "web"
+
+[stem]
+runner = "claude"
+orchestrates = ["/"]
+
+[[vibe]]
+name = "work-force"
+description = "Does the work"
+template = { runner = "shell", repositories = ["web"] }
+
+[[vibe]]
+name = "lead"
+runner = "claude"
+orchestrates = ["work-force"]
+"#;
+
+fn as_caller(
+    caller: &str,
+    request: vibetree_core::protocol::Request,
+) -> (VibePath, vibetree_core::protocol::Request) {
+    (path(caller), request)
+}
+
+#[tokio::test]
+async fn orchestrators_act_only_inside_their_scope() {
+    use vibetree_core::protocol::Request;
+    let fixture = fixture_with("scope", ORCHESTRATED);
+    let daemon = fixture.open();
+    let allowed = |caller: &str, request: Request| {
+        let (caller, request) = as_caller(caller, request);
+        daemon
+            .authorize(&caller, &request)
+            .map_err(|error| error.to_string())
+    };
+
+    let spawn = |parent: &str| Request::Spawn(spawn_request(parent, "task"));
+    assert!(allowed("lead", spawn("work-force")).is_ok());
+    assert!(allowed("lead", Request::List).is_ok());
+    let outside = allowed("lead", spawn("")).unwrap_err();
+    assert!(
+        outside.contains("outside what lead orchestrates (work-force)"),
+        "{outside}"
+    );
+    let itself = allowed("lead", Request::Stop { vibe: path("lead") }).unwrap_err();
+    assert!(itself.contains("cannot act on itself"), "{itself}");
+
+    // The stem orchestrates everything, but not itself.
+    assert!(allowed("", Request::Stop { vibe: path("lead") }).is_ok());
+    assert!(allowed("", Request::Stop { vibe: path("") }).is_err());
+
+    let forced = allowed(
+        "",
+        Request::Remove {
+            vibe: path("work-force/task"),
+            force: true,
+        },
+    )
+    .unwrap_err();
+    assert!(forced.contains("only a person"), "{forced}");
+    assert!(allowed("", Request::Shutdown).is_err());
+    let not_an_orchestrator = allowed("work-force", Request::List).unwrap_err();
+    assert!(
+        not_an_orchestrator.contains("does not orchestrate"),
+        "{not_an_orchestrator}"
+    );
+
+    let briefing = daemon.briefing(&path("lead"));
+    assert!(
+        briefing.contains("You may control: work-force and below"),
+        "{briefing}"
+    );
+    assert!(
+        briefing.contains("- work-force (group): Does the work"),
+        "{briefing}"
+    );
+    assert!(
+        briefing.contains("spawn_vibe here makes a shell vibe in web, on its own git worktree"),
+        "{briefing}"
+    );
+}
+
+#[tokio::test]
+async fn sends_text_as_one_paste_and_reads_the_screen() {
+    let fixture = fixture_with("send", ORCHESTRATED);
+    let mut daemon = fixture.open();
+    let error = daemon
+        .send(&path("work-force"), "hello")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not running"), "{error}");
+
+    daemon
+        .spawn(spawn_request("work-force", "shell-task"))
+        .await
+        .unwrap();
+    let task = path("work-force/shell-task");
+    // Let the shell print its prompt and switch on bracketed paste.
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    daemon
+        .send(&task, "echo first-$((40+2))\necho second-$((50+5))")
+        .await
+        .unwrap();
+    let mut screen = String::new();
+    for _ in 0..30 {
+        screen = daemon.screen(&task, 50).await.unwrap();
+        if screen.contains("second-55") {
+            break;
+        }
+        settle().await;
+    }
+    assert!(screen.contains("first-42"), "{screen}");
+    assert!(screen.contains("second-55"), "{screen}");
 }

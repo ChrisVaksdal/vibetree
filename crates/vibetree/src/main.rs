@@ -2,6 +2,7 @@ mod client;
 mod config_check;
 mod hook;
 mod located;
+mod mcp;
 mod setup;
 mod tree_view;
 mod ui;
@@ -99,6 +100,9 @@ enum Command {
     /// Forward a Claude Code hook event to the daemon (run by Claude Code).
     #[command(hide = true)]
     Hook,
+    /// The MCP server of an orchestrating vibe (run by Claude Code).
+    #[command(hide = true)]
+    Mcp,
 }
 
 #[derive(Args)]
@@ -197,6 +201,7 @@ fn main() -> ExitCode {
         Command::Config(ConfigCommand::Check) => return exit(config_check::run(file)),
         Command::Daemon(command) => daemon(file, command),
         Command::Hook => return hook::run(),
+        Command::Mcp => return mcp::run(),
     };
     exit(result.map(|()| ExitCode::SUCCESS))
 }
