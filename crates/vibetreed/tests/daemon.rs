@@ -693,6 +693,93 @@ async fn sends_text_as_one_paste_and_reads_the_screen() {
     assert!(screen.contains("second-55"), "{screen}");
 }
 
+/// `vibetree send` makes a plain `Send`, as a person; `send_message` wraps
+/// it in `As`. Both meet the same refusals, and only `As` is scoped.
+#[tokio::test]
+async fn people_and_orchestrators_send_through_the_same_checks() {
+    use vibetree_core::protocol::{Request, Response};
+    use vibetreed::server::dispatch;
+    let fixture = fixture_with("send-cli", ORCHESTRATED);
+    let mut daemon = fixture.open();
+    let send = |vibe: &str, text: &str| Request::Send {
+        vibe: path(vibe),
+        text: text.into(),
+    };
+    let error = |response: Response| match response {
+        Response::Error { message } => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // Not running: refused for a person as for an orchestrator.
+    let person = error(dispatch(&mut daemon, send("work-force", "hello")).await);
+    assert!(
+        person.contains("is not running; start it first"),
+        "{person}"
+    );
+    let orchestrator = error(
+        dispatch(
+            &mut daemon,
+            Request::As {
+                caller: path(""),
+                request: Box::new(send("work-force", "hello")),
+            },
+        )
+        .await,
+    );
+    assert_eq!(person, orchestrator);
+
+    daemon
+        .spawn(spawn_request("work-force", "shell-task"))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let empty = error(dispatch(&mut daemon, send("work-force/shell-task", "  \n")).await);
+    assert!(empty.contains("nothing to send"), "{empty}");
+
+    // lead orchestrates work-force only, so its companion shell is outside
+    // its scope. A person is not scoped: the same send reaches the daemon's
+    // own checks.
+    let scoped = error(
+        dispatch(
+            &mut daemon,
+            Request::As {
+                caller: path("lead"),
+                request: Box::new(send("lead/shell", "hello")),
+            },
+        )
+        .await,
+    );
+    assert!(
+        scoped.contains("outside what lead orchestrates"),
+        "{scoped}"
+    );
+    let unscoped = error(dispatch(&mut daemon, send("lead/shell", "hello")).await);
+    assert!(!unscoped.contains("orchestrates"), "{unscoped}");
+
+    // A person's message arrives.
+    match dispatch(
+        &mut daemon,
+        send("work-force/shell-task", "echo cli-$((6*7))"),
+    )
+    .await
+    {
+        Response::Vibe(node) => assert_eq!(node.path, path("work-force/shell-task")),
+        other => panic!("expected the vibe, got {other:?}"),
+    }
+    let mut screen = String::new();
+    for _ in 0..30 {
+        screen = daemon
+            .screen(&path("work-force/shell-task"), 50)
+            .await
+            .unwrap();
+        if screen.contains("cli-42") {
+            break;
+        }
+        settle().await;
+    }
+    assert!(screen.contains("cli-42"), "{screen}");
+}
+
 fn git_output(directory: &Path, arguments: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")
@@ -820,4 +907,128 @@ async fn a_tmux_server_without_its_folder_is_reported() {
 
     let error = daemon.start(&path("console")).await.unwrap_err();
     assert!(error.to_string().contains("kill-server"), "{error:#}");
+}
+
+/// `CONFIG` with the `web` repository in an image environment.
+fn config_in_container() -> String {
+    CONFIG.replacen(
+        "name = \"web\"\n",
+        "name = \"web\"\nenvironment = { image = \"debian:stable\" }\n",
+        1,
+    )
+}
+
+/// The container marker belongs to the process: a vibe started on the host
+/// keeps showing the host after its repository moves to a container, also
+/// across a daemon restart, until it starts again.
+#[tokio::test]
+async fn the_container_marker_follows_the_process_not_the_config() {
+    let fixture = fixture("marker");
+    {
+        let mut daemon = fixture.open();
+        daemon.start(&path("console")).await.unwrap();
+        assert!(!find(&daemon, "console").await.container);
+    }
+    std::fs::write(
+        fixture.directory.path().join("vibetree.toml"),
+        config_in_container(),
+    )
+    .unwrap();
+
+    let mut daemon = fixture.open();
+    let console = find(&daemon, "console").await;
+    assert_eq!(console.status, Some(VibeStatus::Running));
+    assert!(!console.container, "started on the host");
+    // A stopped vibe shows where it would start now.
+    daemon.stop(&path("console")).await.unwrap();
+    assert!(find(&daemon, "console").await.container);
+}
+
+/// The reverse: a vibe started in a container stays marked after its
+/// repository moves back to the host. Panes are made by hand, so no
+/// container is started; one carries the tag, one is from an older
+/// version that only shows `vibetree container-exec` in its start command.
+#[tokio::test]
+async fn a_vibe_started_in_a_container_stays_marked_after_moving_to_the_host() {
+    let fixture = fixture("marker-reverse");
+    let daemon = fixture.open();
+    let new_pane = |session: &str, command: &str| {
+        tmux(
+            &fixture,
+            &[
+                "new-session",
+                "-d",
+                "-s",
+                session,
+                "-P",
+                "-F",
+                "#{pane_id}",
+                command,
+            ],
+        )
+    };
+    let tag = |pane: &str, vibe: &str, option: &str, value: &str| {
+        tmux(&fixture, &["set-option", "-p", "-t", pane, option, value]);
+        tmux(
+            &fixture,
+            &[
+                "set-option",
+                "-t",
+                pane,
+                "@vibetree_session_id",
+                &format!("testhost/test/{vibe}"),
+            ],
+        );
+    };
+
+    // Tagged by this version.
+    let tagged = new_pane("vt-test-console", "sleep 600");
+    tag(&tagged, "console", "@vibetree_id", "testhost/test/console");
+    tag(&tagged, "console", "@vibetree_role", "main");
+    tag(&tagged, "console", "@vibetree_environment", "container");
+
+    // An older version's container pane: `vibetree container-exec` (a
+    // stand-in that only sleeps) and no environment tag.
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let executable = bin.join("vibetree");
+    std::fs::write(&executable, "#!/bin/sh\nexec sleep 600\n").unwrap();
+    std::fs::set_permissions(
+        &executable,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let command = format!(
+        "{} container-exec '{{}}' -- sh",
+        executable.to_string_lossy()
+    );
+    let older = new_pane("vt-test-failing", &command);
+    tag(&older, "failing", "@vibetree_id", "testhost/test/failing");
+    tag(&older, "failing", "@vibetree_role", "main");
+
+    for vibe in ["console", "failing"] {
+        let node = find(&daemon, vibe).await;
+        assert_eq!(node.status, Some(VibeStatus::Running), "{vibe}");
+        assert!(node.container, "{vibe} was started in a container");
+    }
+
+    // A host pane is not marked, whatever the config says.
+    tmux(
+        &fixture,
+        &[
+            "set-option",
+            "-p",
+            "-t",
+            &tagged,
+            "@vibetree_environment",
+            "host",
+        ],
+    );
+    std::fs::write(
+        fixture.directory.path().join("vibetree.toml"),
+        config_in_container(),
+    )
+    .unwrap();
+    let daemon = fixture.open();
+    assert!(!find(&daemon, "console").await.container);
 }

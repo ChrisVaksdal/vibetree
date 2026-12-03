@@ -117,7 +117,7 @@ Libraries: `ratatui` + `crossterm` (TUI), `tokio` (async), `serde` + `toml` (con
 
 - VibeTree runs **its own tmux server** (`tmux -L vibetree`), so its sessions do not mix with yours and it can set server options freely. Your `~/.tmux.conf` still applies.
 - Each vibe with a runner has its own detached tmux session. Group vibes have none. Sessions survive daemon restarts, closed terminals and dropped SSH connections.
-- The session name (`vt-<vibetree>-<path>`) is for display only. Names may contain `-`, so it cannot be parsed back. Each pane carries the full vibe id in the pane option `@vibetree_id` and its role in `@vibetree_role` (`main` or `shell`); the session carries `@vibetree_session_id`, the vibe it is home to. Pane options travel with a pane, so a pane the UI swaps into its own window still belongs to its vibe, and stopping the vibe kills it there. Recovery reads those. Panes are addressed by id, never by window index, because `base-index` varies.
+- The session name (`vt-<vibetree>-<path>`) is for display only. Names may contain `-`, so it cannot be parsed back. Each pane carries the full vibe id in the pane option `@vibetree_id` and its role in `@vibetree_role` (`main` or `shell`), and where its process was started in `@vibetree_environment` (`host` or `container`); the session carries `@vibetree_session_id`, the vibe it is home to. Pane options travel with a pane, so a pane the UI swaps into its own window still belongs to its vibe, and stopping the vibe kills it there. Recovery reads those. Panes are addressed by id, never by window index, because `base-index` varies.
 - `remain-on-exit` is on, so an exited runner keeps its pane, its last output and its exit status until it is started again.
 - **Companion shell** (see 2.3) for `claude` vibes in a repo:
   - Placement is configurable: `window` (a second tab in the same session, the default), `split` (beside the agent) or `none`.
@@ -274,6 +274,8 @@ The read-only tools are pre-allowed (`--allowedTools`); the others go through th
 
 **Dialogs before the session starts.** A worker in a repository Claude Code has not been told to trust stops at the folder trust dialog, and no hook fires until someone answers. A `claude` vibe with no hook yet and a still screen for 15 s therefore shows as needs input. Trust covers a whole repository, worktrees included, so answering once per repository is enough.
 
+**Sending without an orchestrator.** `vibetree send <vibe> "text"` (or the text on stdin) and the TUI's `m` make the same `Send` request without `As`, so they meet the same refusals. Like the other CLI commands they act for the person and are not scoped: the scope guards orchestrators' tool calls, and a shell could run `vibetree stop` anyway. A refusal exits with code 1. In a container no `vibetree.toml` is in reach (the workspace is the repository), so when none is found and `--file` is not given, `send` uses `VIBETREE_SOCKET`, the bridge socket the vibe was started with (3.8); there `vibetree` is the bridge copy in the Claude folder (`vibetree/bin/vibetree`), not on `PATH`. A found config always wins, so an agent testing with its own daemon never reaches the live one through the socket its vibe inherited.
+
 Delegation is ordinary tool calls. Without an orchestrator, you do the same things from the TUI or CLI.
 
 ### 3.6 Messaging between vibes (placeholder)
@@ -354,6 +356,8 @@ The daemon never waits for a container. A container vibe's pane runs `vibetree c
 4. replaces itself with `devcontainer exec`, which applies `remoteUser` and `remoteEnv`, changes to the vibe's directory, and runs the command, or a login shell when there is none.
 
 `devcontainer exec` gives the program a real terminal, follows tmux resizes and passes the exit status back, so an exited runner looks the same as on the host.
+
+Where a vibe runs is decided once, when it starts. Its panes record it (`@vibetree_environment`), and everything about a running vibe goes by that record, not by the config: the container marker in the tree and in `list_vibes`, and whether the daemon opens the bridge socket after a restart. A vibe started on the host whose repository then moves to a container keeps running on the host, shown as such, until it restarts; the same holds the other way round. A vibe without a process shows where it would start now. Panes from versions before the record count as container panes when their start command is `vibetree container-exec`.
 
 #### Worktrees
 
@@ -545,7 +549,7 @@ Keyboard first, mouse optional:
 | `n` | Next vibe that needs input | M3 |
 | `s` | Spawn a vibe under the selected one (name, repository, prompt) | M3 |
 | `S` | Start without opening | M3 |
-| `m` | Type a line into the selected vibe | M3 |
+| `m` | Send a line to the selected vibe, as `vibetree send` (3.5) | M3 |
 | `t` | Open the companion shell (host) | M3 |
 | `e` | Open a shell in the selected vibe's container | v1 |
 | `x` | Stop the selected vibe | M3 |

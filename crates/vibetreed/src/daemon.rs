@@ -436,7 +436,13 @@ impl Daemon {
             pane: live.main.map(|pane| pane.pane_id.clone()),
             worktree_tag: None,
             always: spec.start == StartPolicy::Always,
-            container: spec.runner.is_some() && self.environment(spec).is_container(),
+            // Where its process was started, not where the config would
+            // start it now; that only counts before it has a process.
+            container: spec.runner.is_some()
+                && live.main.map_or_else(
+                    || self.environment(spec).is_container(),
+                    |pane| pane.container,
+                ),
         }
     }
 
@@ -464,8 +470,13 @@ impl Daemon {
             pane: live.shell.map(|pane| pane.pane_id.clone()),
             worktree_tag: None,
             always: false,
-            container: spec.companion_environment == ShellEnvironment::Container
-                && self.environment(spec).is_container(),
+            container: live.shell.map_or_else(
+                || {
+                    spec.companion_environment == ShellEnvironment::Container
+                        && self.environment(spec).is_container()
+                },
+                |pane| pane.container,
+            ),
         }
     }
 
@@ -766,7 +777,8 @@ impl Daemon {
             self.record_older_start_times().await?;
             self.configure_existing_sessions().await;
             self.repair_repositories().await;
-            self.prepare_bridge_if_used();
+            let panes = self.tmux.panes().await?;
+            self.prepare_bridge_if_used(&panes);
             self.panes_tagged = true;
         }
         self.supervise().await?;
@@ -921,10 +933,12 @@ impl Daemon {
         ];
         let mut command = self.command(&spec, &runner, &executable, &socket)?;
         let mut companion_command = Vec::new();
+        let companion_in_container =
+            resolved.is_container() && spec.companion_environment == ShellEnvironment::Container;
         if resolved.is_container() {
             let plan = self.container_plan(&spec, &resolved, &directory, &environment)?;
             command = container_command(&plan, &command)?;
-            if spec.companion_environment == ShellEnvironment::Container {
+            if companion_in_container {
                 companion_command = container_command(&plan, &[])?;
             }
         }
@@ -941,6 +955,7 @@ impl Daemon {
                 environment: &environment,
                 command: &command,
                 window_name: &window_name,
+                container: resolved.is_container(),
             })
             .await?;
 
@@ -963,6 +978,7 @@ impl Daemon {
                         environment: &environment,
                         command: &companion_command,
                         window_name: ROLE_SHELL,
+                        container: companion_in_container,
                     },
                     &main_pane,
                     placement,
@@ -1898,6 +1914,7 @@ mod tests {
             dead_status,
             activity: Some(1000),
             preparing: false,
+            container: false,
             started: Some(800),
             dead_since: dead.then_some(950),
             process: None,

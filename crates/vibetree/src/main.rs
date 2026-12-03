@@ -60,6 +60,18 @@ enum Command {
         #[arg(value_parser = parse_vibe)]
         vibe: VibePath,
     },
+    /// Type a message into a vibe and press Enter, as an orchestrator's
+    /// send_message does.
+    ///
+    /// `vibetree send work-force/layout-42 "rebase on main"`. Without text,
+    /// or with `-`, the message is read from stdin. Refused (exit code 1)
+    /// while the vibe starts, waits for a person, or is not running.
+    Send {
+        #[arg(value_parser = parse_vibe)]
+        vibe: VibePath,
+        /// The message. Several words are joined with spaces.
+        text: Vec<String>,
+    },
     /// Attach this terminal to a vibe's tmux session, starting it if needed.
     Attach {
         #[arg(value_parser = parse_vibe)]
@@ -232,6 +244,7 @@ fn main() -> ExitCode {
         Command::Ls => vibes::list(file),
         Command::Start { vibe } => vibes::start(file, vibe),
         Command::Stop { vibe } => vibes::stop(file, vibe),
+        Command::Send { vibe, text } => vibes::send(file, vibe, &text),
         Command::Attach { vibe } => vibes::attach(file, vibe),
         Command::Spawn(spawn) => vibes::spawn(
             file,

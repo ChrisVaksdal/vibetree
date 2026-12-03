@@ -6,6 +6,9 @@
 //! - pane option `@vibetree_id`: the full vibe id. A pane option, because
 //!   the UI swaps panes into its own window (DESIGN.md 3.4).
 //! - pane option `@vibetree_role`: `main` or `shell`
+//! - pane option `@vibetree_environment`: `host` or `container`, where the
+//!   pane's process was started. It belongs to the process, not to the
+//!   config, which may have moved the repository since.
 //! - session option `@vibetree_session_id`: the vibe whose home the session
 //!   is, so a pane swapped elsewhere still knows where it belongs
 //! - pane option `@vibetree_started`: when the pane's runner started, in
@@ -28,6 +31,9 @@ pub const ROLE_MAIN: &str = "main";
 pub const ROLE_SHELL: &str = "shell";
 /// Also set by `vibetree container-exec`, which spells it out.
 const STARTED_OPTION: &str = "@vibetree_started";
+
+const ENVIRONMENT_HOST: &str = "host";
+const ENVIRONMENT_CONTAINER: &str = "container";
 
 /// Environment variables that must not leak from the daemon's own
 /// environment into vibe sessions.
@@ -56,6 +62,9 @@ pub struct Pane {
     pub activity: Option<u64>,
     /// Set by `vibetree container-exec` while it prepares the container.
     pub preparing: bool,
+    /// The pane's process was started in a container rather than on the
+    /// host.
+    pub container: bool,
     /// When the runner started (`@vibetree_started`). Missing on panes
     /// made by older versions.
     pub started: Option<u64>,
@@ -81,6 +90,8 @@ pub struct NewSession<'a> {
     /// Empty: the user's default shell.
     pub command: &'a [String],
     pub window_name: &'a str,
+    /// `command` runs in a container (through `vibetree container-exec`).
+    pub container: bool,
 }
 
 impl Tmux {
@@ -130,7 +141,12 @@ impl Tmux {
     pub async fn panes(&self) -> Result<Vec<Pane>> {
         // The pane id goes last: it is never empty, so trimming the output
         // cannot drop an empty trailing field.
-        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_session_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{@vibetree_preparing}\t#{@vibetree_started}\t#{pane_dead_time}\t#{pane_pid}\t#{pane_id}";
+        //
+        // Panes from versions before `@vibetree_environment` are told apart
+        // by their start command instead: a container pane runs
+        // `vibetree container-exec`. tmux matches it, so the command itself
+        // (a prompt can hold newlines) never reaches this output.
+        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_session_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{@vibetree_preparing}\t#{@vibetree_environment}\t#{m:*vibetree container-exec *,#{pane_start_command}}\t#{@vibetree_started}\t#{pane_dead_time}\t#{pane_pid}\t#{pane_id}";
         let output = match self.run(["list-panes", "-a", "-F", FORMAT]).await {
             Ok(output) => output,
             Err(error) if is_no_server(&error) => return Ok(Vec::new()),
@@ -149,6 +165,8 @@ impl Tmux {
                     dead_status,
                     activity,
                     preparing,
+                    environment,
+                    started_by_container_exec,
                     started,
                     dead_since,
                     process,
@@ -167,6 +185,7 @@ impl Tmux {
                     dead_status: dead_status.parse().ok(),
                     activity: activity.parse().ok(),
                     preparing: !preparing.is_empty(),
+                    container: started_in_container(environment, started_by_container_exec),
                     started: started.parse().ok(),
                     dead_since: dead_since.parse().ok(),
                     process: process.parse().ok(),
@@ -221,7 +240,8 @@ impl Tmux {
             session.vibe_id,
         ])
         .await?;
-        self.tag_pane(&pane_id, session.vibe_id, ROLE_MAIN).await?;
+        self.tag_pane(&pane_id, session.vibe_id, ROLE_MAIN, session.container)
+            .await?;
         Ok(pane_id)
     }
 
@@ -240,6 +260,7 @@ impl Tmux {
             environment,
             command,
             window_name,
+            container,
         } = *shell;
         let directory = directory.to_string_lossy().into_owned();
         let session_target = format!("={session}:");
@@ -273,11 +294,23 @@ impl Tmux {
         }
         arguments.extend(command.iter().cloned());
         let pane_id = self.run(&arguments).await?;
-        self.tag_pane(&pane_id, vibe_id, ROLE_SHELL).await?;
+        self.tag_pane(&pane_id, vibe_id, ROLE_SHELL, container)
+            .await?;
         Ok(pane_id)
     }
 
-    async fn tag_pane(&self, pane_id: &str, vibe_id: &str, role: &str) -> Result<()> {
+    async fn tag_pane(
+        &self,
+        pane_id: &str,
+        vibe_id: &str,
+        role: &str,
+        container: bool,
+    ) -> Result<()> {
+        let environment = if container {
+            ENVIRONMENT_CONTAINER
+        } else {
+            ENVIRONMENT_HOST
+        };
         let started = crate::state::now().to_string();
         self.run([
             "set-option",
@@ -293,6 +326,13 @@ impl Tmux {
             pane_id,
             "@vibetree_role",
             role,
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            pane_id,
+            "@vibetree_environment",
+            environment,
             ";",
             "set-option",
             "-p",
@@ -466,4 +506,28 @@ fn is_no_server(error: &anyhow::Error) -> bool {
     message.contains("no server running")
         || message.contains("error connecting to")
         || message.contains("server exited unexpectedly")
+}
+
+/// Whether a pane's process was started in a container: its
+/// `@vibetree_environment` tag, or for an untagged pane from an older
+/// version, whether tmux matched its start command to `container-exec`.
+fn started_in_container(environment: &str, started_by_container_exec: &str) -> bool {
+    match environment {
+        ENVIRONMENT_CONTAINER => true,
+        ENVIRONMENT_HOST => false,
+        _ => started_by_container_exec == "1",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_environment_tag_wins_over_the_start_command() {
+        assert!(started_in_container("container", "0"));
+        assert!(!started_in_container("host", "1"));
+        assert!(started_in_container("", "1"));
+        assert!(!started_in_container("", "0"));
+    }
 }
