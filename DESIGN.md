@@ -272,6 +272,8 @@ The read-only tools are pre-allowed (`--allowedTools`); the others go through th
 
 **Dialogs before the session starts.** A worker in a repository Claude Code has not been told to trust stops at the folder trust dialog, and no hook fires until someone answers. A `claude` vibe with no hook yet and a still screen for 15 s therefore shows as needs input. Trust covers a whole repository, worktrees included, so answering once per repository is enough.
 
+**Sending without an orchestrator.** `vibetree send <vibe> "text"` (or the text on stdin) makes the same `Send` request without `As`, so it meets the same refusals. Like every CLI command it acts for the person and are not scoped: the scope guards orchestrators' tool calls, and a shell could run `vibetree stop` anyway. A refusal exits with code 1.
+
 Delegation is ordinary tool calls. Without an orchestrator, you do the same things from the TUI or CLI.
 
 ### 3.6 Messaging between vibes (placeholder)

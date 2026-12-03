@@ -42,6 +42,7 @@ vibetree                        # opens the UI (tmux session vtui-<vibetree>)
 vibetree spawn work-force layout-42 --repo orbit-web --prompt "Fix the layout"
 vibetree ls                     # the tree with statuses
 vibetree attach work-force/layout-42
+vibetree send work-force/layout-42 "rebase on main"   # or pipe the text in
 vibetree stop work-force/layout-42
 vibetree remove work-force/layout-42     # refuses unsaved work without --force
 

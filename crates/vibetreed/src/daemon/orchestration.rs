@@ -112,7 +112,7 @@ impl Daemon {
             ),
             // A dialog may be up (folder trust), whose default answer quits.
             (Some(VibeStatus::Starting), _) => bail!(
-                "{} is still starting; wait for it with wait_for_vibes",
+                "{} is still starting; send once it is idle (wait_for_vibes waits for that)",
                 display_path(path)
             ),
             (Some(VibeStatus::Exited { .. }) | Some(VibeStatus::Dormant), _) | (_, None) => {

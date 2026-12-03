@@ -641,6 +641,93 @@ async fn sends_text_as_one_paste_and_reads_the_screen() {
     assert!(screen.contains("second-55"), "{screen}");
 }
 
+/// `vibetree send` makes a plain `Send`, as a person; `send_message` wraps
+/// it in `As`. Both meet the same refusals, and only `As` is scoped.
+#[tokio::test]
+async fn people_and_orchestrators_send_through_the_same_checks() {
+    use vibetree_core::protocol::{Request, Response};
+    use vibetreed::server::dispatch;
+    let fixture = fixture_with("send-cli", ORCHESTRATED);
+    let mut daemon = fixture.open();
+    let send = |vibe: &str, text: &str| Request::Send {
+        vibe: path(vibe),
+        text: text.into(),
+    };
+    let error = |response: Response| match response {
+        Response::Error { message } => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // Not running: refused for a person as for an orchestrator.
+    let person = error(dispatch(&mut daemon, send("work-force", "hello")).await);
+    assert!(
+        person.contains("is not running; start it first"),
+        "{person}"
+    );
+    let orchestrator = error(
+        dispatch(
+            &mut daemon,
+            Request::As {
+                caller: path(""),
+                request: Box::new(send("work-force", "hello")),
+            },
+        )
+        .await,
+    );
+    assert_eq!(person, orchestrator);
+
+    daemon
+        .spawn(spawn_request("work-force", "shell-task"))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let empty = error(dispatch(&mut daemon, send("work-force/shell-task", "  \n")).await);
+    assert!(empty.contains("nothing to send"), "{empty}");
+
+    // lead orchestrates work-force only, so its companion shell is outside
+    // its scope. A person is not scoped: the same send reaches the daemon's
+    // own checks.
+    let scoped = error(
+        dispatch(
+            &mut daemon,
+            Request::As {
+                caller: path("lead"),
+                request: Box::new(send("lead/shell", "hello")),
+            },
+        )
+        .await,
+    );
+    assert!(
+        scoped.contains("outside what lead orchestrates"),
+        "{scoped}"
+    );
+    let unscoped = error(dispatch(&mut daemon, send("lead/shell", "hello")).await);
+    assert!(!unscoped.contains("orchestrates"), "{unscoped}");
+
+    // A person's message arrives.
+    match dispatch(
+        &mut daemon,
+        send("work-force/shell-task", "echo cli-$((6*7))"),
+    )
+    .await
+    {
+        Response::Vibe(node) => assert_eq!(node.path, path("work-force/shell-task")),
+        other => panic!("expected the vibe, got {other:?}"),
+    }
+    let mut screen = String::new();
+    for _ in 0..30 {
+        screen = daemon
+            .screen(&path("work-force/shell-task"), 50)
+            .await
+            .unwrap();
+        if screen.contains("cli-42") {
+            break;
+        }
+        settle().await;
+    }
+    assert!(screen.contains("cli-42"), "{screen}");
+}
+
 fn git_output(directory: &Path, arguments: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")
