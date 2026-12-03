@@ -106,14 +106,8 @@ pub fn run(config: Option<&Path>, options: Options) -> Result<()> {
 /// A modal input at the bottom of the screen.
 enum Input {
     Spawn(SpawnForm),
-    Send {
-        path: VibePath,
-        pane: String,
-        text: String,
-    },
-    ConfirmRemove {
-        path: VibePath,
-    },
+    Send { path: VibePath, text: String },
+    ConfirmRemove { path: VibePath },
 }
 
 pub struct SpawnForm {
@@ -683,10 +677,9 @@ impl App {
             return;
         };
         match (&node.pane, node.status) {
-            (Some(pane), Some(status)) if !matches!(status, VibeStatus::Exited { .. }) => {
+            (Some(_), Some(status)) if !matches!(status, VibeStatus::Exited { .. }) => {
                 self.input = Some(Input::Send {
                     path: node.path.clone(),
-                    pane: pane.clone(),
                     text: String::new(),
                 });
             }
@@ -756,21 +749,23 @@ impl App {
                 }
                 None
             }
-            Input::Send {
-                path,
-                pane,
-                mut text,
-            } => match key.code {
+            Input::Send { path, mut text } => match key.code {
+                // Through the daemon, as `vibetree send` and send_message:
+                // typing into a permission prompt or the folder trust
+                // dialog would answer it blind.
                 KeyCode::Enter => {
-                    match self.tmux.send_line(&pane, &text) {
-                        Ok(()) => self.note(format!("sent to {}", display(&path))),
-                        Err(error) => self.error(format!("{error:#}")),
+                    let request = Request::Send {
+                        vibe: path.clone(),
+                        text,
+                    };
+                    if self.request_vibe(request).is_some() {
+                        self.note(format!("sent to {}", display(&path)));
                     }
                     None
                 }
                 code => {
                     edit(&mut text, code);
-                    Some(Input::Send { path, pane, text })
+                    Some(Input::Send { path, text })
                 }
             },
             Input::Spawn(mut form) => match key.code {

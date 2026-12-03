@@ -42,6 +42,7 @@ vibetree                        # opens the UI (tmux session vtui-<vibetree>)
 vibetree spawn work-force layout-42 --repo orbit-web --prompt "Fix the layout"
 vibetree ls                     # the tree with statuses
 vibetree attach work-force/layout-42
+vibetree send work-force/layout-42 "rebase on main"   # or pipe the text in
 vibetree stop work-force/layout-42
 vibetree remove work-force/layout-42     # refuses unsaved work without --force
 
@@ -60,7 +61,7 @@ Vibe paths look like `experts/web-expert`; `/` is the stem. The daemon starts on
 | `Enter` | Open the selected vibe, starting it first if needed |
 | `t` | Open its companion shell |
 | `n` | Next vibe that needs input |
-| `m` | Type a line into the selected vibe |
+| `m` | Send a line to the selected vibe (refused while it waits for you) |
 | `s` | Spawn a vibe under the selected one |
 | `S` / `x` | Start / stop |
 | `X` | Remove a spawned vibe and its worktree (asks first) |

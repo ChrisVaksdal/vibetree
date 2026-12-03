@@ -272,6 +272,8 @@ The read-only tools are pre-allowed (`--allowedTools`); the others go through th
 
 **Dialogs before the session starts.** A worker in a repository Claude Code has not been told to trust stops at the folder trust dialog, and no hook fires until someone answers. A `claude` vibe with no hook yet and a still screen for 15 s therefore shows as needs input. Trust covers a whole repository, worktrees included, so answering once per repository is enough.
 
+**Sending without an orchestrator.** `vibetree send <vibe> "text"` (or the text on stdin) and the TUI's `m` make the same `Send` request without `As`, so they meet the same refusals. Like the other CLI commands they act for the person and are not scoped: the scope guards orchestrators' tool calls, and a shell could run `vibetree stop` anyway. A refusal exits with code 1. In a container no `vibetree.toml` is in reach (the workspace is the repository), so when none is found and `--file` is not given, `send` uses `VIBETREE_SOCKET`, the bridge socket the vibe was started with (3.8); there `vibetree` is the bridge copy in the Claude folder (`vibetree/bin/vibetree`), not on `PATH`. A found config always wins, so an agent testing with its own daemon never reaches the live one through the socket its vibe inherited.
+
 Delegation is ordinary tool calls. Without an orchestrator, you do the same things from the TUI or CLI.
 
 ### 3.6 Messaging between vibes (placeholder)
@@ -543,7 +545,7 @@ Keyboard first, mouse optional:
 | `n` | Next vibe that needs input | M3 |
 | `s` | Spawn a vibe under the selected one (name, repository, prompt) | M3 |
 | `S` | Start without opening | M3 |
-| `m` | Type a line into the selected vibe | M3 |
+| `m` | Send a line to the selected vibe, as `vibetree send` (3.5) | M3 |
 | `t` | Open the companion shell (host) | M3 |
 | `e` | Open a shell in the selected vibe's container | v1 |
 | `x` | Stop the selected vibe | M3 |

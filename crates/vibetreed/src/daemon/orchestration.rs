@@ -21,6 +21,21 @@ const PASTE_SETTLE: Duration = Duration::from_millis(150);
 /// Most lines `Screen` returns.
 const MAXIMUM_SCREEN_LINES: usize = 400;
 
+/// Why a message to a vibe that waits for an answer is refused, and what to
+/// do instead. A person (`vibetree send`, the TUI's `m`) and an orchestrator
+/// (send_message) both read it.
+fn needs_input_refusal(path: &VibePath) -> String {
+    let argument = if path.is_stem() {
+        "/".to_owned()
+    } else {
+        path.to_string()
+    };
+    format!(
+        "{} is waiting for an answer (a permission prompt, or a dialog such as folder trust), which only a person can give: open it with Enter in the TUI, or `vibetree attach {argument}`, and answer it there. An orchestrator cannot answer it; tell the person which vibe waits.",
+        display_path(path)
+    )
+}
+
 impl Daemon {
     /// The subtrees `caller` may control. Empty: it is not an orchestrator.
     fn orchestrates(&self, caller: &VibePath) -> Vec<VibePath> {
@@ -106,13 +121,10 @@ impl Daemon {
     pub async fn send(&mut self, path: &VibePath, text: &str) -> Result<VibeNode> {
         let node = self.node_for(path).await?;
         let pane = match (node.status, &node.pane) {
-            (Some(VibeStatus::NeedsInput), _) => bail!(
-                "{} is waiting for an answer (a permission prompt, or a dialog such as folder trust); that is for a person to give",
-                display_path(path)
-            ),
+            (Some(VibeStatus::NeedsInput), _) => bail!(needs_input_refusal(path)),
             // A dialog may be up (folder trust), whose default answer quits.
             (Some(VibeStatus::Starting), _) => bail!(
-                "{} is still starting; wait for it with wait_for_vibes",
+                "{} is still starting; send once it is idle (wait_for_vibes waits for that)",
                 display_path(path)
             ),
             (Some(VibeStatus::Exited { .. }) | Some(VibeStatus::Dormant), _) | (_, None) => {
@@ -239,5 +251,28 @@ impl Daemon {
 ",
         );
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_needs_input_refusal_says_how_to_answer() {
+        let refusal = needs_input_refusal(&"work-force/layout-42".parse().unwrap());
+        assert!(
+            refusal.starts_with("work-force/layout-42 is waiting for an answer"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("`vibetree attach work-force/layout-42`"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("tell the person which vibe"), "{refusal}");
+        // The stem is `/` on the command line.
+        let stem = needs_input_refusal(&VibePath::stem());
+        assert!(stem.starts_with("stem is waiting"), "{stem}");
+        assert!(stem.contains("`vibetree attach /`"), "{stem}");
     }
 }

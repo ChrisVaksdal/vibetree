@@ -47,12 +47,6 @@ impl Tmux {
         )
     }
 
-    /// Types `text` into a pane and presses Enter.
-    pub fn send_line(&self, pane: &str, text: &str) -> Result<()> {
-        self.run(&["send-keys", "-t", pane, "-l", text])?;
-        self.run(&["send-keys", "-t", pane, "Enter"]).map(drop)
-    }
-
     /// Switch mode: moves a client to the pane's session, window and pane.
     /// Without a client name, tmux picks the one attached to this pane.
     pub fn switch_to(&self, client: Option<&str>, pane: &str) -> Result<()> {
