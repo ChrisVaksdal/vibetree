@@ -344,10 +344,10 @@ Devcontainers are driven with the `devcontainer` CLI (`devcontainer up`, `devcon
 
 #### Worktrees
 
-- A vibe with a worktree gets `git worktree add --relative-paths <repo>/.worktrees/<name> -b <branch>`.
+- A vibe with a worktree gets `git worktree add <repo>/.worktrees/<name> -b <branch>`, after which VibeTree rewrites the worktree's `.git` file to a relative path (`gitdir: ../../.git/worktrees/<name>`).
 - **Worktrees live inside the repo directory**, so the devcontainer's normal workspace mount already contains them. No extra mounts are needed.
 - `.worktrees/` is added to `.git/info/exclude`, not to `.gitignore`, so VibeTree never changes the repo's tracked files.
-- `--relative-paths` (git 2.48 or newer) matters. By default a worktree's `.git` file holds an absolute host path, and git inside the container then fails because the repo is mounted somewhere else (`/workspaces/<repo>`). Relative paths work on both sides.
+- Relative links matter. By default a worktree's `.git` file holds an absolute host path, and git inside the container then fails, because the repo is mounted somewhere else (`/workspaces/<repo>`). A relative link works on both sides. Not `git worktree add --relative-paths`, though: that also sets `extensions.relativeWorktrees` in the repository, and git before 2.48 (Ubuntu 24.04 ships 2.43) then refuses the **whole repository**, main checkout included. VibeTree used it until v1 and broke git in such devcontainers; the daemon now removes the extension on start and keeps those worktrees working. The repository's record of each worktree stays absolute, so `git worktree list` in a container shows host paths, which is harmless.
 - Declared vibes run in the repo's main checkout unless they set `worktree = true`. Template vibes get a worktree unless the template sets `worktree = false`.
 
 #### Shared `~/.claude`

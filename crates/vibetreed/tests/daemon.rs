@@ -640,3 +640,81 @@ async fn sends_text_as_one_paste_and_reads_the_screen() {
     assert!(screen.contains("first-42"), "{screen}");
     assert!(screen.contains("second-55"), "{screen}");
 }
+
+fn git_output(directory: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(arguments)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[tokio::test]
+async fn worktrees_need_no_git_extension_and_old_ones_are_repaired() {
+    let fixture = fixture("portable");
+    let repository = fixture.root().join("web");
+
+    // An older version's worktree: made with --relative-paths.
+    let old = repository.join(".worktrees/old");
+    git(
+        &repository,
+        &[
+            "worktree",
+            "add",
+            "--relative-paths",
+            "-b",
+            "agent/old",
+            old.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        git_output(
+            &repository,
+            &["config", "--get", "extensions.relativeWorktrees"]
+        ),
+        "true"
+    );
+
+    let mut daemon = fixture.open();
+    daemon.tick().await.unwrap();
+    assert_eq!(
+        git_output(
+            &repository,
+            &["config", "--get", "extensions.relativeWorktrees"]
+        ),
+        ""
+    );
+    assert_eq!(
+        git_output(&old, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "agent/old"
+    );
+
+    let node = daemon
+        .spawn(spawn_request("work-force", "new"))
+        .await
+        .unwrap();
+    let worktree = node.worktree.unwrap().path;
+    for path in [&old, &worktree] {
+        let link = std::fs::read_to_string(path.join(".git")).unwrap();
+        assert!(link.starts_with("gitdir: ../../.git/worktrees/"), "{link}");
+    }
+    assert_eq!(
+        git_output(
+            &repository,
+            &["config", "--get", "extensions.relativeWorktrees"]
+        ),
+        ""
+    );
+    assert_eq!(
+        git_output(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "agent/new"
+    );
+    // The repository still knows both worktrees.
+    let listing = git_output(&repository, &["worktree", "list"]);
+    assert!(
+        listing.contains("agent/old") && listing.contains("agent/new"),
+        "{listing}"
+    );
+}

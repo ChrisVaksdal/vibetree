@@ -583,6 +583,30 @@ impl Daemon {
         Ok(())
     }
 
+    /// Undoes `--relative-paths` worktrees from older versions, which made
+    /// git before 2.48 (as in Ubuntu 24.04 devcontainers) refuse the
+    /// repository. See [`git::drop_relative_worktrees_extension`].
+    async fn repair_repositories(&self) {
+        let root = self.root();
+        for repository in &self.config.repositories {
+            let directory = repository.directory(&root);
+            if !directory.join(".git").exists() {
+                continue;
+            }
+            match git::drop_relative_worktrees_extension(&directory).await {
+                Ok(changes) => {
+                    for change in changes {
+                        log(format!("{}: {change}", repository.name));
+                    }
+                }
+                Err(error) => log(format!(
+                    "{}: cannot remove extensions.relativeWorktrees: {error:#}",
+                    repository.name
+                )),
+            }
+        }
+    }
+
     /// Gives sessions that were made by an older version, or before a
     /// daemon restart, the current keys, options and badge. Idempotent.
     async fn configure_existing_sessions(&self) {
@@ -680,6 +704,7 @@ impl Daemon {
         if !self.panes_tagged {
             self.tag_older_panes().await?;
             self.configure_existing_sessions().await;
+            self.repair_repositories().await;
             self.panes_tagged = true;
         }
         self.supervise().await?;

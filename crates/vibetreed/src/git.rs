@@ -160,12 +160,20 @@ pub fn worktree_path(repository: &Path, name: &str) -> PathBuf {
     repository.join(WORKTREES_DIRECTORY).join(name)
 }
 
-/// Adds a worktree with relative paths, so it also works from inside a
-/// container where the repository is mounted elsewhere.
+/// Adds a worktree that also works inside a container, where the
+/// repository is mounted at another path.
+///
+/// Not with `--relative-paths`: that sets `extensions.relativeWorktrees` in
+/// the repository, and git before 2.48 (Ubuntu 24.04 has 2.43) then refuses
+/// the whole repository, main checkout included. Instead the worktree is
+/// added with absolute paths and only its `.git` file is made relative,
+/// which every git version understands. The repository's own record of the
+/// worktree stays absolute; inside a container `git worktree list` shows
+/// the host path, which is harmless.
 pub async fn add_worktree(repository: &Path, path: &Path, plan: &BranchPlan) -> Result<()> {
     ensure_excluded(repository).await?;
     let path_text = path.to_string_lossy();
-    let mut arguments = vec!["worktree", "add", "--relative-paths"];
+    let mut arguments = vec!["-c", "worktree.useRelativePaths=false", "worktree", "add"];
     let remote_reference;
     match plan {
         BranchPlan::New { branch, base } => {
@@ -179,7 +187,92 @@ pub async fn add_worktree(repository: &Path, path: &Path, plan: &BranchPlan) -> 
             arguments.extend(["--track", "-b", branch, &path_text, &remote_reference]);
         }
     }
-    run(repository, &arguments).await.map(drop)
+    run(repository, &arguments).await?;
+    make_link_relative(path).await
+}
+
+/// Rewrites a worktree's `.git` file (`gitdir: <path>`) with a path
+/// relative to the worktree.
+async fn make_link_relative(worktree: &Path) -> Result<()> {
+    let file = worktree.join(".git");
+    let text = tokio::fs::read_to_string(&file)
+        .await
+        .with_context(|| format!("cannot read {}", file.display()))?;
+    let target = Path::new(
+        text.trim()
+            .strip_prefix("gitdir:")
+            .with_context(|| format!("{} is not a worktree link", file.display()))?
+            .trim(),
+    );
+    if target.is_relative() {
+        return Ok(());
+    }
+    let relative = relative_path(&worktree.canonicalize()?, &target.canonicalize()?);
+    tokio::fs::write(&file, format!("gitdir: {}\n", relative.display()))
+        .await
+        .with_context(|| format!("cannot write {}", file.display()))
+}
+
+/// The path from directory `from` to `to`; both absolute and canonical.
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let from: Vec<_> = from.components().collect();
+    let to: Vec<_> = to.components().collect();
+    let common = from
+        .iter()
+        .zip(&to)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut path: PathBuf = std::iter::repeat_n("..", from.len() - common).collect();
+    path.extend(&to[common..]);
+    path
+}
+
+/// Undoes `--relative-paths` worktrees, which older VibeTree versions made:
+/// removes `extensions.relativeWorktrees`, so git before 2.48 (as in many
+/// devcontainers) can open the repository again, and keeps each worktree
+/// working with an absolute record in the repository and a relative link
+/// in the worktree. Returns what it changed.
+pub async fn drop_relative_worktrees_extension(repository: &Path) -> Result<Vec<String>> {
+    let enabled = run(
+        repository,
+        &["config", "--get", "extensions.relativeWorktrees"],
+    )
+    .await
+    .is_ok_and(|value| value == "true");
+    if !enabled {
+        return Ok(Vec::new());
+    }
+    let mut changes = Vec::new();
+    let listing = run(repository, &["worktree", "list", "--porcelain"]).await?;
+    let main = repository.canonicalize()?;
+    for worktree in listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .filter(|worktree| worktree.canonicalize().is_ok_and(|path| path != main))
+    {
+        let link = worktree.join(".git");
+        let Ok(text) = tokio::fs::read_to_string(&link).await else {
+            continue; // a missing worktree; `git worktree prune` deals with it
+        };
+        let Some(target) = text.trim().strip_prefix("gitdir:").map(str::trim) else {
+            continue;
+        };
+        let administrative = worktree.join(target).canonicalize()?;
+        let record = administrative.join("gitdir");
+        tokio::fs::write(&record, format!("{}\n", link.canonicalize()?.display()))
+            .await
+            .with_context(|| format!("cannot write {}", record.display()))?;
+        make_link_relative(&worktree).await?;
+        changes.push(format!("kept {} working", worktree.display()));
+    }
+    run(
+        repository,
+        &["config", "--unset", "extensions.relativeWorktrees"],
+    )
+    .await?;
+    changes.push("removed extensions.relativeWorktrees".to_owned());
+    Ok(changes)
 }
 
 /// Adds `.worktrees/` to `.git/info/exclude`, never to `.gitignore`.
