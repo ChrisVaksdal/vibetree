@@ -574,6 +574,30 @@ impl Daemon {
         Ok(())
     }
 
+    /// Gives sessions that were made by an older version, or before a
+    /// daemon restart, the current keys, options and badge. Idempotent.
+    async fn configure_existing_sessions(&self) {
+        let Ok(panes) = self.tmux.panes().await else {
+            return;
+        };
+        let prefix = format!("{}/{}/", self.host, self.config.vibetree.name);
+        let mut done = std::collections::HashSet::new();
+        for pane in panes {
+            // The home mark, not the pane's own id: a pane the UI borrowed
+            // sits in the UI session.
+            let home = &pane.session_vibe_id;
+            if (home.starts_with(&prefix) || home == prefix.trim_end_matches('/'))
+                && done.insert(pane.session.clone())
+                && let Err(error) = self.configure_session(&pane.pane_id).await
+            {
+                log(format!(
+                    "{}: cannot configure tmux session: {error:#}",
+                    pane.session
+                ));
+            }
+        }
+    }
+
     /// The status-line badge: how many vibes need input, and the first one.
     fn badge(nodes: &[VibeNode]) -> String {
         let waiting: Vec<&VibeNode> = nodes
@@ -643,6 +667,7 @@ impl Daemon {
     pub async fn tick(&mut self) -> Result<()> {
         if !self.panes_tagged {
             self.tag_older_panes().await?;
+            self.configure_existing_sessions().await;
             self.panes_tagged = true;
         }
         self.supervise().await?;
