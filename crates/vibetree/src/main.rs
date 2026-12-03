@@ -3,6 +3,7 @@ mod config_check;
 mod hook;
 mod located;
 mod setup;
+mod tree_view;
 mod vibes;
 
 use std::path::PathBuf;

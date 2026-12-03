@@ -1,5 +1,6 @@
 //! Commands that act on vibes through the daemon.
 
+use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,12 +8,13 @@ use std::process::Command;
 use anyhow::{Result, anyhow, bail};
 use vibetree_core::locations::Locations;
 use vibetree_core::protocol::{
-    AdoptRequest, DaemonInfo, Origin, Request, Response, SpawnRequest, VibeNode,
+    AdoptRequest, DaemonInfo, Request, Response, SpawnRequest, VibeNode,
 };
-use vibetree_core::{Name, VibePath, VibeStatus};
+use vibetree_core::{Name, VibePath};
 
 use crate::client::Client;
 use crate::located::{self, Located};
+use crate::tree_view;
 
 /// A connected daemon plus the config it serves.
 pub struct Session {
@@ -57,25 +59,17 @@ pub fn parse_vibe(text: &str) -> Result<VibePath, String> {
         .map_err(|error| format!("{error}"))
 }
 
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
 pub fn display(path: &VibePath) -> String {
     if path.is_stem() {
         "stem".to_owned()
     } else {
         path.to_string()
-    }
-}
-
-fn status_text(status: Option<VibeStatus>) -> String {
-    match status {
-        None => String::new(),
-        Some(VibeStatus::Dormant) => "dormant".into(),
-        Some(VibeStatus::Starting) => "starting".into(),
-        Some(VibeStatus::Running) => "running".into(),
-        Some(VibeStatus::NeedsInput) => "needs input".into(),
-        Some(VibeStatus::Idle) => "idle".into(),
-        Some(VibeStatus::Exited { code: Some(0) }) => "exited".into(),
-        Some(VibeStatus::Exited { code: Some(code) }) => format!("failed ({code})"),
-        Some(VibeStatus::Exited { code: None }) => "exited".into(),
     }
 }
 
@@ -86,56 +80,19 @@ pub fn list(config: Option<&Path>) -> Result<()> {
         "{} on {}  (tmux -L {})",
         session.info.vibetree, session.info.host, session.info.tmux_socket
     );
-    for node in &vibes {
-        print_node(node, &session.located.root);
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let text = tree_view::render(&vibes, &session.located.root, now(), color);
+    if !text.is_empty() {
+        println!("{text}");
     }
     Ok(())
-}
-
-fn print_node(node: &VibeNode, root: &Path) {
-    let depth = node.path.segments().len();
-    let name = node
-        .path
-        .name()
-        .map_or("stem".to_owned(), |name| name.to_string());
-    let runner = node.runner.as_ref().map_or("group", |runner| runner.kind());
-    let mut details = Vec::new();
-    match (&node.worktree, &node.repository) {
-        (Some(worktree), Some(repository)) => {
-            details.push(format!("{repository} @ {}", worktree.branch));
-        }
-        (None, Some(repository)) if node.origin != Origin::Companion => {
-            details.push(repository.to_string());
-        }
-        _ => {}
-    }
-    if node.always {
-        details.push("always".into());
-    }
-    if node.origin == Origin::Spawned {
-        details.push("spawned".into());
-    }
-    if node.repository.is_none()
-        && node.runner.is_some()
-        && let Some(directory) = &node.directory
-        && directory != root
-    {
-        details.push(directory.display().to_string());
-    }
-    println!(
-        "{indent}{name:<width$} {runner:<8} {status:<12} {details}",
-        indent = "  ".repeat(depth),
-        width = 24usize.saturating_sub(depth * 2),
-        status = status_text(node.status),
-        details = details.join("  "),
-    );
 }
 
 fn print_started(node: &VibeNode) {
     println!(
         "{}: {}{}",
         display(&node.path),
-        status_text(node.status),
+        node.status.map(tree_view::status_text).unwrap_or_default(),
         node.tmux_session
             .as_ref()
             .map_or(String::new(), |session| format!(
@@ -160,7 +117,11 @@ pub fn start(config: Option<&Path>, vibe: VibePath) -> Result<()> {
 pub fn stop(config: Option<&Path>, vibe: VibePath) -> Result<()> {
     let session = Session::open(config)?;
     let node = session.vibe(&Request::Stop { vibe })?;
-    println!("{}: {}", display(&node.path), status_text(node.status));
+    println!(
+        "{}: {}",
+        display(&node.path),
+        node.status.map(tree_view::status_text).unwrap_or_default()
+    );
     Ok(())
 }
 
