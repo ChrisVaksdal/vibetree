@@ -881,10 +881,12 @@ impl Daemon {
         ];
         let mut command = self.command(&spec, &runner, &executable, &socket)?;
         let mut companion_command = Vec::new();
+        let companion_in_container =
+            resolved.is_container() && spec.companion_environment == ShellEnvironment::Container;
         if resolved.is_container() {
             let plan = self.container_plan(&spec, &resolved, &directory, &environment)?;
             command = container_command(&plan, &command)?;
-            if spec.companion_environment == ShellEnvironment::Container {
+            if companion_in_container {
                 companion_command = container_command(&plan, &[])?;
             }
         }
@@ -901,6 +903,7 @@ impl Daemon {
                 environment: &environment,
                 command: &command,
                 window_name: &window_name,
+                container: resolved.is_container(),
             })
             .await?;
 
@@ -923,6 +926,7 @@ impl Daemon {
                         environment: &environment,
                         command: &companion_command,
                         window_name: ROLE_SHELL,
+                        container: companion_in_container,
                     },
                     &main_pane,
                     placement,
@@ -1843,6 +1847,7 @@ mod tests {
             dead_status,
             activity: Some(1000),
             preparing: false,
+            container: false,
         }
     }
 
