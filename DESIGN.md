@@ -353,6 +353,8 @@ The daemon never waits for a container. A container vibe's pane runs `vibetree c
 
 `devcontainer exec` gives the program a real terminal, follows tmux resizes and passes the exit status back, so an exited runner looks the same as on the host.
 
+Where a vibe runs is decided once, when it starts. Its panes record it (`@vibetree_environment`), and everything about a running vibe goes by that record, not by the config: the container marker in the tree and in `list_vibes`, and whether the daemon opens the bridge socket after a restart. A vibe started on the host whose repository then moves to a container keeps running on the host, shown as such, until it restarts; the same holds the other way round. A vibe without a process shows where it would start now. Panes from versions before the record count as container panes when their start command is `vibetree container-exec`.
+
 #### Worktrees
 
 - A vibe with a worktree gets `git worktree add <repo>/.worktrees/<name> -b <branch>`, after which VibeTree rewrites the worktree's `.git` file to a relative path (`gitdir: ../../.git/worktrees/<name>`).

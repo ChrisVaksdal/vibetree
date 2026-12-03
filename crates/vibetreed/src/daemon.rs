@@ -417,7 +417,13 @@ impl Daemon {
             pane: live.main.map(|pane| pane.pane_id.clone()),
             worktree_tag: None,
             always: spec.start == StartPolicy::Always,
-            container: spec.runner.is_some() && self.environment(spec).is_container(),
+            // Where its process was started, not where the config would
+            // start it now; that only counts before it has a process.
+            container: spec.runner.is_some()
+                && live.main.map_or_else(
+                    || self.environment(spec).is_container(),
+                    |pane| pane.container,
+                ),
         }
     }
 
@@ -445,8 +451,13 @@ impl Daemon {
             pane: live.shell.map(|pane| pane.pane_id.clone()),
             worktree_tag: None,
             always: false,
-            container: spec.companion_environment == ShellEnvironment::Container
-                && self.environment(spec).is_container(),
+            container: live.shell.map_or_else(
+                || {
+                    spec.companion_environment == ShellEnvironment::Container
+                        && self.environment(spec).is_container()
+                },
+                |pane| pane.container,
+            ),
         }
     }
 
