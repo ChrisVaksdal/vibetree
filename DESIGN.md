@@ -4,46 +4,87 @@ Status: draft, 2026-12-03
 
 ## 1. Purpose
 
-VibeTree is a terminal tool for one developer who runs many Claude Code agents across several repositories. Each agent works on its own git worktree, optionally inside a container. They may run on the local machine or on remote VMs.
+VibeTree is a terminal tool for one developer who runs many Claude Code agents, terminals and scripts across several repositories. Each one has a place in a tree of roles and tasks. Work can run in git worktrees, optionally inside containers, on the local machine or on remote VMs.
 
 The loop it is built around:
 
-1. See which agents need attention (blocked, waiting for input, finished, failing).
-2. Attach to one, act, detach.
-3. Spawn new work into a repo or a task, by hand or through an orchestrating agent.
+1. See what needs attention (blocked, waiting for input, finished, failing).
+2. Attach to it, act, detach.
+3. Start new work under the right role, by hand or through an orchestrating agent.
 
 Anything that does not serve that loop is out of scope until it does.
+
+The tree is meant to be configurable and modular: roles, teams and what they run are declared in config, not built into the tool.
 
 ### Non-goals
 
 - Multi-user or team use. Single user, own machines, own SSH keys.
 - Replacing tmux. tmux hosts every PTY.
 - Replacing Claude Code's UI. Agents are the real interactive `claude` CLI.
-- Mandatory LLM orchestration. The root orchestrator is optional.
+- Mandatory LLM orchestration. The stem can run nothing.
 
 ## 2. Concepts
 
-| Concept | Description |
+### 2.1 Glossary
+
+| Term | Meaning |
 |---|---|
-| Host | A machine running `vibetreed`. Local, or a VM reached over SSH or VPN. |
-| Workspace | A named set of repositories plus config, defined in `vibetree.toml`. |
-| Agent | One `claude` process in one tmux session. It has a kind, a parent, a working directory and a status. |
-| Agent kind | `orchestrator` (root, optional), `repository` (one per repo), `task` (one per worktree/branch). |
-| Environment | Where an agent runs: `host` (plain process) or `container` (devcontainer or compose service). |
-| Event | A status change reported by a Claude Code hook in an agent. |
+| **VibeTree** | The tool. |
+| **vibetree** | One instance: a tree of vibes, plus the repos it may use. Defined by a `vibetree.toml`. |
+| **stem** | The root vibe of a vibetree. It can run something (such as an orchestrator) or nothing. |
+| **vibe** | Any node in the tree. It has a purpose (a role or a task), optionally a runner, and optionally children. |
+| **runner** | What a vibe runs: `claude`, `shell`, `command`, or nothing (a pure group). |
+| **declared vibe** | A vibe defined in `vibetree.toml`. Typically a long-lived role or team. |
+| **spawned vibe** | A vibe created at runtime from a template, typically a task. |
+| **template** | Part of a declared vibe: how its spawned children are made (runner, repo, prompt, branch prefix). |
+| **repo** | A git repository a vibe can run in. A resource, not a level of the tree. |
+| **host** | A machine running `vibetreed`. Local, or a VM reached over SSH or VPN. |
+| **environment** | Where a repo's vibes run: the host, or a container (devcontainer, compose service or image). |
 
-Tree shape:
+### 2.2 Example
 
 ```
-workspace
- └─ orchestrator        (optional)
-     ├─ repository: orbit-web
-     │   ├─ task #42 layout-agent    worktree agent/layout-42
-     │   └─ task #43 test-agent      worktree agent/tests-43
-     └─ repository: orbit-api
+vibetree "orbit"
+ └─ stem                           runner: claude (orchestrator), or none
+     ├─ router                     claude, start = always
+     ├─ experts                    group
+     │   ├─ web-expert             claude @ orbit-web
+     │   └─ firmware-expert        claude @ orbit-firmware
+     ├─ housekeeping               group, takes handoffs (see 3.6)
+     │   └─ (spawned per handoff)
+     ├─ work-force                 group with a template
+     │   ├─ layout-42              spawned: claude @ orbit-web, worktree agent/layout-42
+     │   │   └─ shell              companion shell, same worktree
+     │   └─ tests-43               spawned: claude @ orbit-web, worktree agent/tests-43
+     └─ fw-watch                   command: cargo watch @ orbit-firmware
 ```
 
-Agent ids are globally unique and include the host: `<host>/<workspace>/<agent>`. That makes remote tree branches possible later without changing the protocol.
+Typical roles (all of them are just config):
+
+- **router / summarizer**: routes questions and handoffs, summarizes state.
+- **expert team**: agents in different repos, ready to answer questions about them.
+- **housekeeping team**: agents in different repos that pick up handoffs and deferred tasks from workers or orchestrators, when you ask for it.
+- **work-force**: agents in one or more repos working on tasks.
+
+### 2.3 Rules
+
+- **Declared vs spawned.** Declared vibes come from config and are always in the tree, even when nothing runs. Spawned vibes are created under a declared vibe that has a template, and are persisted by the daemon until removed.
+- **Spawned vibes can spawn.** A spawned vibe's children use the template of its nearest ancestor that has one.
+- **Roles start instances on demand.** A declared role does not mean a process that runs all day. Long-lived `claude` sessions fill their context, compact and get worse. A role is a declaration (prompt, repo, runner). Its runner starts when it is needed, or a fresh child is spawned per question or handoff. `start = "always"` keeps a runner going where that pays off (a router, a watcher script).
+- **A vibe runs in one place**: a repo's main checkout, a worktree of a repo, or (without a repo) the vibetree root on the host.
+- **Companion shell.** A `claude` vibe in a repo gets a child vibe `shell` (runner `shell`, same directory) in the same tmux session, unless configured off.
+
+### 2.4 Ids
+
+A vibe id is the host, the vibetree and the path of the vibe in the tree:
+
+```
+devbox/orbit                          the stem
+devbox/orbit/experts/web-expert
+devbox/orbit/work-force/layout-42
+```
+
+The host is part of the id from the start, so subtrees on remote hosts can later join one tree without changing the protocol.
 
 ## 3. Architecture
 
@@ -70,51 +111,63 @@ Cargo workspace:
 - `vibetreed`: daemon. Owns state, tmux, worktrees, containers, MCP server, summarizer.
 - `vibetree`: single binary for the TUI (`vibetree`), the CLI (`vibetree spawn`, `vibetree ls`, and so on), the hook entry point (`vibetree hook <event>`) and the remote bridge (`vibetree proxy`).
 
-Libraries: `ratatui` + `crossterm` (TUI), `tokio` (async), `serde` + `toml` (config), `rmcp` or similar for the MCP server (to be evaluated).
+Libraries: `ratatui` + `crossterm` (TUI), `tokio` (async), `serde` + `toml` (config), `toml_edit` (writing config), `rmcp` or similar for the MCP server (to be evaluated).
 
 ### 3.2 tmux layout
 
-- Each agent runs in its own detached tmux session named `vt-<workspace>-<agent>`. Sessions survive daemon restarts, closed terminals and dropped SSH connections.
-- Each agent session also has a **companion shell**: a plain shell in the agent's worktree.
-  - Placement is configurable: `window` (a second tab in the agent session, the default), `split` (beside the agent) or `none`.
+- Each vibe with a runner has its own detached tmux session. Group vibes have none. Sessions survive daemon restarts, closed terminals and dropped SSH connections.
+- The session name (`vt-<vibetree>-<path>`) is for display only. Names may contain `-`, so it cannot be parsed back. The full vibe id is stored in a tmux session option, which is what recovery reads.
+- **Companion shell** (see 2.3) for `claude` vibes in a repo:
+  - Placement is configurable: `window` (a second tab in the same session, the default), `split` (beside the agent) or `none`.
   - By default it runs **on the host**, even when the agent runs in a container. That is where git credentials, SSH keys and tools that devcontainers often lack are available.
-  - A container shell in the same worktree opens on demand (key `e`). It is a separate window, created on first use.
-- The UI runs in a tmux session `vt-ui-<workspace>`. The right side runs the ratatui app (tree and widgets).
+  - A container shell in the same directory opens on demand (key `e`), as a separate window created on first use.
+- The UI runs in a tmux session `vt-ui-<vibetree>`. The right side runs the ratatui app (tree and widgets).
 - Previews in the tree come from `tmux capture-pane -p`, refreshed on events and on a slow timer.
-- The tmux status bar of the UI session is the bottom bar (windows: agents, editor, notes).
+- The tmux status bar of the UI session is the bottom bar (windows: vibes, editor, notes).
 
 #### Attaching: two candidates, both prototyped in M3
 
-**A. swap-pane.** The agent's pane is swapped into the left slot of the UI window, and the previous one is swapped back.
+**A. swap-pane.** The vibe's pane is swapped into the left slot of the UI window, and the previous one is swapped back.
 
 | Pros | Cons |
 |---|---|
-| Tree and agent are visible together, as in the Figma | Panes physically move between sessions. A crash mid-swap leaves panes in the wrong session, so recovery logic is needed |
+| Tree and vibe are visible together, as in the Figma | Panes physically move between sessions. A crash mid-swap leaves panes in the wrong session, so recovery logic is needed |
 | The left pane is the real PTY, not a mirror | Every swap resizes the pane, so the Claude UI reflows and redraws |
 | One screen, no context switch | Moves one pane only. A companion shell in a `split` does not come along, and tabs do not exist in the left slot |
-| | Breaks the "each agent owns its session" model that makes recovery simple |
+| | Breaks the "each vibe owns its session" model that makes recovery simple |
 
-**B. switch-client.** Attaching switches the tmux client to the agent's own session. A key returns to the UI session.
+**B. switch-client.** Attaching switches the tmux client to the vibe's own session. A key returns to the UI session.
 
 | Pros | Cons |
 |---|---|
 | Nothing moves. Very robust, trivial recovery | The tree is not visible while attached |
-| The agent session keeps its own layout, so the companion shell works as a tab or a split | Feels like separate screens, not one workspace |
-| Same mechanism for remote agents (`ssh -t host tmux attach`) | Needs another way to notice other agents while attached |
+| The session keeps its own layout, so the companion shell works as a tab or a split | Feels like separate screens, not one workspace |
+| Same mechanism for remote vibes (`ssh -t host tmux attach`) | Needs another way to notice other vibes while attached |
 | No resize churn: each session keeps its size | |
 
 B's main con is mitigated by:
 
-- a status line in every agent session showing a needs-input count and the next agent (`n` jumps there), and
-- the tree as a `tmux display-popup` overlay on a hotkey, usable from any agent session.
+- a status line in every vibe session showing a needs-input count and the next vibe (`n` jumps there), and
+- the tree as a `tmux display-popup` overlay on a hotkey, usable from any session.
 
 Current lean: B, because the companion shell and remote attach both fit it without extra work. M3 decides with both prototypes in hand.
 
-### 3.3 Status from hooks
+### 3.3 Status
 
-Every agent is started with generated Claude Code settings that install hooks, plus environment variables:
+| Status | Meaning |
+|---|---|
+| `dormant` | Declared or persisted, runner not started |
+| `starting` | Started, no event yet |
+| `running` | Working (`claude`: a turn is in progress; `command`/`shell`: process alive) |
+| `needs_input` | `claude` waits for permission or input |
+| `idle` | `claude` finished its turn |
+| `exited` | Process gone, with exit code when known. Non-zero shows as failed |
 
-- `VIBETREE_AGENT_ID`
+Group vibes have no status of their own. The tree shows an aggregate of their children (for example, a needs-input count).
+
+**`claude` vibes** report through Claude Code hooks. Each is started with generated settings that install hooks, plus environment variables:
+
+- `VIBETREE_VIBE_ID`
 - `VIBETREE_SOCKET` (bind-mounted into containers)
 
 Each hook runs `vibetree hook <event>`, which reads the hook JSON from stdin and forwards it to the daemon.
@@ -122,40 +175,92 @@ Each hook runs `vibetree hook <event>`, which reads the hook JSON from stdin and
 | Hook | Status |
 |---|---|
 | `UserPromptSubmit`, `PreToolUse` | running |
-| `Notification` (permission or input) | needs input |
-| `Stop` | idle (turn finished) |
-| `SubagentStop` | updates child counts and summary |
+| `Notification` (permission or input) | needs_input |
+| `Stop` | idle |
+| `SubagentStop` | updates the summary |
 | tmux session gone | exited |
 
 The hook must never block or fail the agent. If the daemon is unreachable it exits 0 at once.
+
+**`command` and `shell` vibes** get process status from tmux (`pane_dead`, `pane_dead_status`).
 
 To verify: the exact CLI flags for injecting settings and MCP config per session (`--settings`, `--mcp-config`).
 
 ### 3.4 Summaries
 
-- Triggered by `Stop` and `Notification` events, with a debounce per agent (about 20 s). No polling.
-- Input: the tail of the agent's transcript (path comes from the hook payload). For agents in containers, the daemon maps the container path to the host path through the `~/.claude` mount (see 3.6).
+- Triggered by `Stop` and `Notification` events, with a debounce per vibe (about 20 s). No polling.
+- Input: the tail of the agent's transcript (path comes from the hook payload). For agents in containers, the daemon maps the container path to the host path through the `~/.claude` mount (see 3.8).
 - Model: Haiku. Output: one line of status plus up to three bullets (done, doing, blocked on).
-- Idle agents cost nothing.
-- Can be turned off per workspace.
+- Idle vibes cost nothing.
+- Can be turned off per vibetree.
 
 ### 3.5 Orchestration through MCP
 
-The daemon exposes an MCP server. Any agent can be given it: the root orchestrator, a repository agent, or none.
+The daemon exposes an MCP server. Any `claude` vibe can be given it: the stem, a team lead, a task, or none.
 
 | Tool | Purpose |
 |---|---|
-| `spawn_agent(repository, task, branch?, prompt)` | Create a worktree and start a task agent |
-| `list_agents(scope?)` | Tree with statuses |
-| `get_status(agent)` / `get_summary(agent)` | State and the latest summary |
-| `send_message(agent, text)` | Send input to an agent (`tmux send-keys`) |
-| `stop_agent(agent)` | Stop the agent. The worktree stays |
-| `list_worktrees(repository?)` | Worktrees with their cleanup tags (see 3.6) |
-| `remove_worktree(agent, force?)` | Remove a stopped agent's worktree and, if it is merged, its branch |
+| `spawn_vibe(parent, name, repository?, branch?, base?, prompt?)` | Spawn a vibe from the nearest template (see 3.7) |
+| `start_vibe(vibe)` | Start the runner of a dormant vibe |
+| `list_vibes(scope?)` | Subtree with statuses |
+| `get_status(vibe)` / `get_summary(vibe)` | State and the latest summary |
+| `send_message(vibe, text)` | Send input to a vibe (`tmux send-keys`) |
+| `stop_vibe(vibe)` | Stop the runner. The worktree stays |
+| `list_worktrees(repository?)` | Worktrees with their cleanup tags (see 3.8) |
+| `remove_worktree(vibe, force?)` | Remove a stopped vibe's worktree and, if it is merged, its branch |
 
 Delegation is ordinary tool calls. Without an orchestrator, you do the same things from the TUI or CLI.
 
-### 3.6 Worktrees and containers
+### 3.6 Messaging between vibes (placeholder)
+
+Roles are largely defined by what they accept. Spawning alone does not cover "experts answer questions" or "housekeeping picks up handoffs". Planned primitives, not designed yet:
+
+| Primitive | Shape | Typical receiver |
+|---|---|---|
+| `ask(vibe, question)` | Synchronous: waits for an answer | expert team |
+| `handoff(vibe, task)` | Asynchronous: queued, picked up later | housekeeping team |
+| `defer(task, until?)` | Parked until you release it, or until a time | your own queue, housekeeping |
+
+To decide later, together with the orchestration hierarchy:
+
+- How a role declares what it accepts (for example `accepts = ["ask"]`).
+- Whether a receiver answers in a long-lived session or in a fresh spawned child per message (2.3 leans to the latter).
+- Where queues live (daemon state) and how they show in the UI.
+- How an answer gets back to an asker that is blocked inside a tool call.
+
+### 3.7 Creating repos and vibes
+
+**Repos** are declared in `vibetree.toml`. They change rarely and belong in version control.
+
+- `vibetree init` scans the vibetree root for git repos and writes a first `vibetree.toml`.
+- `vibetree repo add <path | git-url> [--name x]` clones the repo if given a URL, appends a `[[repository]]` entry (keeping comments and formatting) and prints the environment it detected. Key `A` in the TUI does the same.
+- Agents do not edit the config. There is no MCP tool for adding repos.
+
+**Declared vibes** are edited in `vibetree.toml`. The daemon reloads the file on change.
+
+**Spawned vibes** are created at runtime and persisted in daemon state (`~/.local/state/vibetree/`), never in the config. After a restart or reboot they are still listed, `dormant` or `exited`, with their worktrees.
+
+```
+vibetree spawn <parent> <name> [--repo R] [--branch B] [--base REF] [--prompt TEXT | --prompt-file F]
+   TUI:  s  → form: name, repo, branch, base, prompt
+   MCP:  spawn_vibe(parent, name, repository?, branch?, base?, prompt?)
+```
+
+The parent's nearest template decides the runner and defaults. If the template has a worktree, the branch is chosen like this:
+
+| Case | What happens |
+|---|---|
+| No `--branch` | New branch `<branch_prefix><name>` (default prefix `agent/`) from `origin/<default_branch>`, after a fetch |
+| `--branch` is a new name | New branch from `--base` |
+| `--branch` exists locally | Check out the existing branch in a new worktree |
+| `--branch` exists only on the remote | Create a local branch that tracks the remote one |
+| Branch already checked out elsewhere | Refuse with a clear error (git allows one worktree per branch) |
+
+Without a prompt, a `claude` vibe starts interactively and waits for you. With one, the prompt is sent as the first message.
+
+`vibetree adopt <parent> <worktree-path>` turns an existing worktree into a spawned vibe, so work started by hand can join the tree.
+
+### 3.8 Worktrees and containers
 
 #### Environment resolution
 
@@ -167,17 +272,18 @@ Per repository, the first match wins:
 
 Devcontainers are driven with the `devcontainer` CLI (`devcontainer up`, `devcontainer exec`), so the repo's own lifecycle hooks, features and mounts keep working.
 
-- Default: **one container per repository**, shared by the repository agent and all its task agents.
-- A task can opt into its own container (`isolate = true`) when it needs its own ports or services.
+- Default: **one container per repository**, shared by every vibe that runs in that repo.
+- A template can opt its spawned vibes into their own container (`isolate = true`) when they need their own ports or services.
 - Shared caches are named volumes mounted into every container (npm/pnpm, cargo, pip, ccache, ...).
 - Firmware work: device passthrough (`/dev/ttyACM*`, USB probes) is configured per repository. Hardware attached to one machine is a main reason to run part of a tree on a remote host.
 
 #### Worktrees
 
-- Each task agent gets `git worktree add --relative-paths <repo>/.worktrees/<task> -b <branch>`.
+- A vibe with a worktree gets `git worktree add --relative-paths <repo>/.worktrees/<name> -b <branch>`.
 - **Worktrees live inside the repo directory**, so the devcontainer's normal workspace mount already contains them. No extra mounts are needed.
 - `.worktrees/` is added to `.git/info/exclude`, not to `.gitignore`, so VibeTree never changes the repo's tracked files.
-- `--relative-paths` (git 2.48 or newer) matters. By default a worktree's `.git` file holds an absolute host path, and git inside the container then fails because the repo is mounted somewhere else (`/workspaces/<repo>`). Relative paths work on both sides. Fallback for older git: mount the repo at the same absolute path in the container.
+- `--relative-paths` (git 2.48 or newer) matters. By default a worktree's `.git` file holds an absolute host path, and git inside the container then fails because the repo is mounted somewhere else (`/workspaces/<repo>`). Relative paths work on both sides.
+- Declared vibes run in the repo's main checkout unless they set `worktree = true`. Template vibes get a worktree unless the template sets `worktree = false`.
 
 #### Shared `~/.claude`
 
@@ -194,75 +300,117 @@ Caveat: transcripts of container sessions are stored under the container's worki
 
 #### Cleanup
 
-Worktrees are never removed automatically. Each worktree node in the tree carries a tag:
+Worktrees are never removed automatically. Each vibe with a worktree carries a tag:
 
 | Tag | Meaning |
 |---|---|
-| `active` | Agent running or idle |
-| `stopped` | Agent stopped, worktree kept |
+| `active` | Runner running or idle |
+| `stopped` | Runner stopped, worktree kept |
 | `merged` | Branch merged into the default branch (`git branch --merged`, or the upstream pull request merged) |
 | `dirty` | Uncommitted or unpushed changes |
 
-Removal is manual: from the TUI (`X`, with confirmation), or by an orchestrator or sub-orchestrator through `remove_worktree`. A `dirty` worktree is refused unless `force` is set, and the TUI shows what would be lost.
+Removal is manual: from the TUI (`X`, with confirmation), or by an orchestrating vibe through `remove_worktree`. A `dirty` worktree is refused unless `force` is set, and the TUI shows what would be lost. Removing the worktree of a spawned vibe also removes the vibe from the tree.
 
-Containers come in v1. v0 runs agents on the host.
+Containers come in v1. v0 runs everything on the host.
 
-### 3.7 Remote hosts
+### 3.9 Remote hosts
 
 - Every host runs its own `vibetreed`. There is no central server.
 - `vibetree connect <ssh-host>` runs `ssh <host> vibetree proxy`, a stdio bridge to the remote daemon socket. Authentication, VPN and keys come from SSH. No open ports, no custom auth.
-- Attaching to a remote agent runs `ssh -t <host> tmux attach -t <session>`. The companion shell comes along, because it lives in the same remote session.
-- Later (federation): a local daemon mounts a remote daemon's subtree into its own tree, so one workspace can have branches on several hosts. Host-qualified agent ids keep this possible.
+- Attaching to a remote vibe runs `ssh -t <host> tmux attach -t <session>`. The companion shell comes along, because it lives in the same remote session.
+- Later (federation): a local daemon mounts a remote daemon's subtree into its own tree, so one vibetree can have vibes on several hosts. Host-qualified vibe ids keep this possible.
 
 ## 4. Configuration
 
-Per workspace, in `vibetree.toml` (can be checked into a meta repository):
+One `vibetree.toml` per vibetree (can be checked into a meta repository). Vibes are a flat list: each names its `parent` by path, and a parent must be declared before its children. That keeps deep trees readable in TOML.
 
 ```toml
-[workspace]
+[vibetree]
 name = "orbit"
-root = "~/src/orbit"
-
-[orchestrator]
-enabled = true
-prompt_file = "prompts/orchestrator.md"
+root = "~/src/orbit"            # repository paths are relative to this
 
 [summaries]
 enabled = true
 model = "claude-haiku-5-5"
 debounce_seconds = 20
 
-[caches]
+[caches]                        # name = mount point inside containers
 cargo = "/usr/local/cargo/registry"
 pnpm = "/root/.local/share/pnpm/store"
 
-[companion_shell]
-location = "window"                # window | split | none
-environment = "host"               # host | container
+[companion_shell]               # default for claude vibes in a repo
+location = "window"             # window | split | none
+environment = "host"            # host | container
+
+# --- Repos ---------------------------------------------------------------
 
 [[repository]]
 name = "orbit-web"
-path = "orbit-web"
-default_branch = "main"
-# No environment set: uses .devcontainer/ if present, otherwise the host.
+default_branch = "main"         # default: detected
+# No environment: uses .devcontainer/ if present, otherwise the host.
 caches = ["pnpm"]
 
 [[repository]]
 name = "orbit-firmware"
-path = "orbit-firmware"
 environment = { compose = "docker-compose.yml", service = "dev" }
 devices = ["/dev/ttyACM0"]
 caches = ["cargo"]
-companion_shell = { location = "split" }   # per-repository override
+companion_shell = { location = "split" }
 
-[[repository]]
-name = "orbit-tools"
-path = "orbit-tools"
-environment = "host"               # ignore the repo's devcontainer
+# --- Tree ----------------------------------------------------------------
+
+[stem]                          # omit, or omit runner, for no orchestrator
+runner = "claude"
+prompt_file = "prompts/orchestrator.md"
+
+[[vibe]]
+name = "router"
+runner = "claude"
+arguments = ["--model", "claude-haiku-5-5"]
+start = "always"                # always | on_demand (default)
+
+[[vibe]]
+name = "experts"                # no runner: a group
+
+[[vibe]]
+name = "web-expert"
+parent = "experts"
+runner = "claude"
+repository = "orbit-web"
+prompt_file = "prompts/web-expert.md"
+
+[[vibe]]
+name = "work-force"
+description = "Agents working on tasks"
+template = { runner = "claude", repositories = ["orbit-web", "orbit-firmware"], branch_prefix = "agent/" }
+
+[[vibe]]
+name = "fw-watch"
+runner = "command"
+command = "cargo watch -x check"
+repository = "orbit-firmware"
+start = "always"
 
 [widgets]
-right_rail = ["system", "git", "selected_task", "scratch"]
+right_rail = ["selected_vibe", "git", "system", "scratch"]
 ```
+
+Vibe fields:
+
+| Field | Meaning |
+|---|---|
+| `name` | Unique among its siblings |
+| `parent` | Path of the parent (`experts`, `teams/web`). Default: the stem |
+| `description` | Shown in the tree and given to orchestrators |
+| `runner` | `claude`, `shell` or `command`. Omitted: a group |
+| `command` | Required for `runner = "command"`, run with `sh -c` |
+| `repository` | Repo to run in. Omitted: the vibetree root on the host |
+| `worktree` | Run in an own worktree instead of the main checkout (default `false`) |
+| `start` | `on_demand` (default) or `always` |
+| `prompt` / `prompt_file` | First message to a `claude` runner |
+| `arguments` | Extra command-line arguments for the runner |
+| `companion_shell` | Override for this vibe |
+| `template` | How spawned children are made: `runner`, `command`, `repository` or `repositories` (allowed set), `worktree` (default `true`), `branch_prefix` (default `agent/`), `isolate`, `prompt_file`, `arguments`, `companion_shell` |
 
 Global user config (`~/.config/vibetree/config.toml`): keybindings, theme, known remote hosts, default Claude flags.
 
@@ -270,29 +418,31 @@ Global user config (`~/.config/vibetree/config.toml`): keybindings, theme, known
 
 Layout (from the Figma):
 
-- **Left**: the focused terminal. Defaults to the orchestrator, or the first repository agent. (With attach mode B, see 3.2, this is the preview, and attaching switches to the agent's session.)
-- **Middle**: the agent tree. Each node shows name, kind, status, branch, environment (host or container) and a summary line. Task nodes also show the worktree cleanup tag (`stopped`, `merged`, `dirty`) clearly, so finished work is easy to spot. Agents that need input sort to the top of their level and raise a badge in the bottom bar.
+- **Left**: the focused terminal. Defaults to the stem, or the first running vibe. (With attach mode B, see 3.2, this is the preview, and attaching switches to the vibe's session.)
+- **Middle**: the tree. Each vibe shows name, runner, status, repo and branch, environment (host or container) and a summary line. Dormant declared vibes are dimmed. Vibes with a worktree show the cleanup tag (`stopped`, `merged`, `dirty`) clearly. Vibes that need input sort to the top of their level, and their groups and the bottom bar show a badge.
 - **Right rail**: widgets that follow the selection:
-  - `selected_task`: summary, checklist, what it blocks and what blocks it.
-  - `git`: the selected agent's worktree (branch, ahead/behind, changed files).
+  - `selected_vibe`: summary, checklist, what it blocks and what blocks it.
+  - `git`: the selected vibe's checkout or worktree (branch, ahead/behind, changed files).
   - `system`: host totals plus CPU and memory of the selected container.
-  - `scratch`: a notes and todo file for the workspace, readable by agents.
+  - `scratch`: a notes and todo file for the vibetree, readable by agents.
 
 Keyboard first, mouse optional:
 
 | Key | Action |
 |---|---|
-| `j` / `k` | Move selection (previews the selected agent) |
-| `Enter` | Attach the selected agent in the left pane |
+| `j` / `k` | Move selection (previews the selected vibe) |
+| `h` / `l` | Collapse / expand |
+| `Enter` | Attach the selected vibe (starts it if dormant) |
 | `p` | Pin the left pane (selection stops changing it) |
-| `n` | Next agent that needs input |
-| `s` | Spawn a task under the selected repository |
-| `m` | Send a message to the selected agent |
-| `t` | Open the selected agent's companion shell (host) |
-| `e` | Open a shell in the selected agent's container |
-| `x` | Stop the selected agent |
+| `n` | Next vibe that needs input |
+| `s` | Spawn a vibe under the selected one |
+| `m` | Send a message to the selected vibe |
+| `t` | Open the companion shell (host) |
+| `e` | Open a shell in the selected vibe's container |
+| `x` | Stop the selected vibe |
 | `X` | Remove the selected worktree (asks first, refuses `dirty` without force) |
-| `Home` | Back to the orchestrator |
+| `A` | Add a repo |
+| `Home` | Back to the stem |
 
 No clock widget. The terminal already shows the time.
 
@@ -300,32 +450,38 @@ No clock widget. The terminal already shows the time.
 
 ### v0: local tree
 
-- [ ] M0. Cargo workspace, core types, config loading, `vibetree.toml` validation.
-- [ ] M1. Daemon: socket, state store, spawn and stop agents in tmux with companion shells, git worktrees (relative paths, inside the repo), recovery of existing `vt-*` sessions after restart.
-- [ ] M2. `vibetree hook` and event bus: hook-driven statuses.
-- [ ] M3. TUI: tree, capture-pane previews, pin, needs-input badge, worktree tags and manual removal. Prototype both attach modes (swap-pane and switch-client plus popup tree), then pick one and record why.
-- [ ] M4. MCP server and the optional orchestrator, including `list_worktrees` and `remove_worktree`.
+- [x] M0. Cargo workspace, core types (names, vibe ids, runners, statuses), config loading and validation of repos and the vibe tree (`vibetree config check`).
+- [ ] M1. Daemon: socket, state store, declared vibes from config, `spawn` and `adopt` from templates, the `claude`, `shell` and `command` runners in tmux, companion shells, git worktrees (relative paths, inside the repo), recovery after restart, `vibetree init` and `vibetree repo add`.
+- [ ] M2. `vibetree hook` and event bus: hook-driven statuses, process status for other runners.
+- [ ] M3. TUI: tree, capture-pane previews, pin, needs-input badges, worktree tags and manual removal. Prototype both attach modes (swap-pane and switch-client plus popup tree), then pick one and record why.
+- [ ] M4. MCP server (3.5) and a stem orchestrator.
 
 ### v1
 
 - [ ] Containers: environment resolution, the devcontainer CLI, one container per repository, `isolate`, shared caches, device passthrough, shared `~/.claude` with the path map, container shell (`e`).
 - [ ] Event-driven Haiku summaries.
-- [ ] Widgets: git, system, selected task, scratch.
+- [ ] Widgets: git, system, selected vibe, scratch.
 - [ ] Remote: `vibetree proxy` and `vibetree connect`.
+- [ ] Messaging between vibes: `ask`, `handoff`, `defer` (3.6).
 
 ### Later
 
-- Federation: remote subtrees inside one workspace tree.
+- Federation: remote subtrees inside one vibetree.
 - A native PTY backend, only if tmux becomes a real limit.
 
 ## 7. Open questions
 
-1. Attach mode: swap-pane or switch-client (see 3.2). M3 decides.
-2. Container user and UID: devcontainers often run as `vscode` (UID 1000). If your host UID differs, files in the shared `~/.claude` and in worktrees get the wrong owner. Check `updateRemoteUserUID` on your devcontainers.
-3. Devcontainers whose `postCreateCommand` already installs or configures Claude Code: VibeTree must not fight that setup.
+1. Orchestration hierarchy: is the orchestrator the stem's runner, or a vibe beside the router? How far down can vibes orchestrate? Decided together with 3.6.
+2. Attach mode: swap-pane or switch-client (see 3.2). M3 decides.
+3. Declared vibes in a repo's main checkout share it with you. Fine for read-mostly roles such as experts. Roles that write should set `worktree = true`.
+4. Container user and UID: devcontainers often run as `vscode` (UID 1000). If your host UID differs, files in the shared `~/.claude` and in worktrees get the wrong owner. Check `updateRemoteUserUID` on your devcontainers.
+5. Devcontainers whose `postCreateCommand` already installs or configures Claude Code: VibeTree must not fight that setup.
 
 Decided:
 
-- Containers share the host `~/.claude` (3.6).
-- Worktrees are removed manually only, with clear tags (3.6).
-- Every agent session has a companion shell, on the host by default (3.2).
+- Nomenclature: vibetree, stem, vibe, runner, declared and spawned vibes, templates (2.1).
+- Roles start instances on demand. `start = "always"` is opt-in (2.3).
+- Containers share the host `~/.claude` (3.8).
+- Worktrees are removed manually only, with clear tags (3.8).
+- `claude` vibes in a repo get a companion shell, on the host by default (3.2).
+- Repos live in config, spawned vibes in daemon state (3.7).
