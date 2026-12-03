@@ -83,6 +83,8 @@ struct Live<'a> {
     shell: Option<&'a Pane>,
     /// Latest hook status and since when (`claude` runners only).
     hook: Option<(VibeStatus, u64)>,
+    /// The vibe's own session, even while the UI has borrowed its pane.
+    home: Option<&'a str>,
     runs_claude: bool,
     /// Current time, for the activity fallback.
     now: u64,
@@ -121,7 +123,8 @@ impl Live<'_> {
     }
 
     fn session(&self) -> Option<&str> {
-        self.main.or(self.shell).map(|pane| pane.session.as_str())
+        self.home
+            .or_else(|| self.main.or(self.shell).map(|pane| pane.session.as_str()))
     }
 }
 
@@ -346,6 +349,10 @@ impl Daemon {
             now: now(),
             ..Live::default()
         };
+        live.home = panes
+            .iter()
+            .find(|pane| pane.session_vibe_id == id)
+            .map(|pane| pane.session.as_str());
         for pane in panes.iter().filter(|pane| pane.vibe_id == id) {
             match pane.role.as_str() {
                 ROLE_MAIN => live.main = Some(pane),
@@ -740,7 +747,14 @@ impl Daemon {
             };
             if let Err(error) = self
                 .tmux
-                .add_companion(&session, &main_pane, placement, &directory, &environment)
+                .add_companion(
+                    &session,
+                    &id,
+                    &main_pane,
+                    placement,
+                    &directory,
+                    &environment,
+                )
                 .await
             {
                 log(format!("{id}: no companion shell: {error:#}"));
@@ -765,10 +779,7 @@ impl Daemon {
         if spec.runner.is_none() {
             bail!("{} is a group, it has nothing to stop", display_path(path));
         }
-        let panes = self.tmux.panes().await?;
-        if let Some(session) = self.live(&panes, path).session() {
-            self.tmux.kill_session(session).await?;
-        }
+        self.kill(path).await?;
         self.state.record(path).held = true;
         self.save()?;
         log(format!("stopped {}", self.vibe_id(path)));
@@ -787,7 +798,7 @@ impl Daemon {
         let taken = |name: &str| {
             panes
                 .iter()
-                .any(|pane| pane.session == name && pane.vibe_id != id)
+                .any(|pane| pane.session == name && owner(pane) != id)
         };
         let mut candidate = base.clone();
         let mut counter = 2;
@@ -1210,7 +1221,12 @@ impl Daemon {
 
     async fn kill(&self, path: &VibePath) -> Result<()> {
         let panes = self.tmux.panes().await?;
-        if let Some(session) = self.live(&panes, path).session() {
+        let live = self.live(&panes, path);
+        // The UI may have borrowed a pane into its own window.
+        for pane in [live.main, live.shell].into_iter().flatten() {
+            self.tmux.kill_pane(&pane.pane_id).await?;
+        }
+        if let Some(session) = live.session() {
             self.tmux.kill_session(session).await?;
         }
         Ok(())
@@ -1329,6 +1345,16 @@ async fn bind_keys(tmux: &Tmux) -> Result<()> {
     tmux.bind("T", &["run-shell", "-b", &popup]).await
 }
 
+/// The vibe a pane's session belongs to. Sessions from older versions only
+/// carry the vibe id itself.
+fn owner(pane: &Pane) -> &str {
+    if pane.session_vibe_id.is_empty() {
+        &pane.vibe_id
+    } else {
+        &pane.session_vibe_id
+    }
+}
+
 /// Single-quotes a string for `sh -c`.
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
@@ -1434,6 +1460,7 @@ mod tests {
         Pane {
             session: "s".into(),
             vibe_id: "h/t/a".into(),
+            session_vibe_id: "h/t/a".into(),
             role: ROLE_MAIN.into(),
             pane_id: "%1".into(),
             dead,
@@ -1450,6 +1477,7 @@ mod tests {
             main,
             shell: None,
             hook,
+            home: None,
             runs_claude,
             now: 1005,
         };

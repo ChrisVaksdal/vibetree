@@ -3,8 +3,14 @@
 //!
 //! Sessions and panes are tagged with user options so the daemon can find
 //! them again after a restart:
-//! - session option `@vibetree_id`: the full vibe id
+//! - pane option `@vibetree_id`: the full vibe id. A pane option, because
+//!   the UI swaps panes into its own window (DESIGN.md 3.4).
 //! - pane option `@vibetree_role`: `main` or `shell`
+//! - session option `@vibetree_session_id`: the vibe whose home the session
+//!   is, so a pane swapped elsewhere still knows where it belongs
+//!
+//! Sessions made before pane ids existed carry `@vibetree_id` as a session
+//! option; `#{@vibetree_id}` falls back to it, so they keep working.
 //!
 //! Panes are always addressed by id (`%3`), never by window index, because
 //! the user's tmux.conf may change `base-index`.
@@ -29,8 +35,11 @@ pub struct Tmux {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pane {
     pub session: String,
-    /// Empty when the session is not a vibe session.
+    /// Empty when the pane does not belong to a vibe.
     pub vibe_id: String,
+    /// The vibe whose home this pane's session is. Empty for sessions that
+    /// are not vibe sessions, and for sessions made by older versions.
+    pub session_vibe_id: String,
     /// Empty when the pane was not created by VibeTree.
     pub role: String,
     pub pane_id: String,
@@ -92,7 +101,7 @@ impl Tmux {
     pub async fn panes(&self) -> Result<Vec<Pane>> {
         // The pane id goes last: it is never empty, so trimming the output
         // cannot drop an empty trailing field.
-        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{pane_id}";
+        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_session_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{window_activity}\t#{pane_id}";
         let output = match self.run(["list-panes", "-a", "-F", FORMAT]).await {
             Ok(output) => output,
             Err(error) if is_no_server(&error) => return Ok(Vec::new()),
@@ -102,14 +111,23 @@ impl Tmux {
             .lines()
             .filter_map(|line| {
                 let fields: Vec<&str> = line.split('\t').collect();
-                let [session, vibe_id, role, dead, dead_status, activity, pane_id] =
-                    fields.as_slice()
+                let [
+                    session,
+                    vibe_id,
+                    session_vibe_id,
+                    role,
+                    dead,
+                    dead_status,
+                    activity,
+                    pane_id,
+                ] = fields.as_slice()
                 else {
                     return None;
                 };
                 Some(Pane {
                     session: (*session).to_owned(),
                     vibe_id: (*vibe_id).to_owned(),
+                    session_vibe_id: (*session_vibe_id).to_owned(),
                     role: (*role).to_owned(),
                     pane_id: (*pane_id).to_owned(),
                     dead: *dead == "1",
@@ -162,19 +180,11 @@ impl Tmux {
             "set-option",
             "-t",
             &pane_id,
-            "@vibetree_id",
+            "@vibetree_session_id",
             session.vibe_id,
         ])
         .await?;
-        self.run([
-            "set-option",
-            "-p",
-            "-t",
-            &pane_id,
-            "@vibetree_role",
-            ROLE_MAIN,
-        ])
-        .await?;
+        self.tag_pane(&pane_id, session.vibe_id, ROLE_MAIN).await?;
         Ok(pane_id)
     }
 
@@ -182,6 +192,7 @@ impl Tmux {
     pub async fn add_companion(
         &self,
         session: &str,
+        vibe_id: &str,
         main_pane: &str,
         placement: CompanionPlacement,
         directory: &Path,
@@ -218,16 +229,38 @@ impl Tmux {
             arguments.push(format!("{name}={value}"));
         }
         let pane_id = self.run(&arguments).await?;
+        self.tag_pane(&pane_id, vibe_id, ROLE_SHELL).await?;
+        Ok(pane_id)
+    }
+
+    async fn tag_pane(&self, pane_id: &str, vibe_id: &str, role: &str) -> Result<()> {
         self.run([
             "set-option",
             "-p",
             "-t",
-            &pane_id,
+            pane_id,
+            "@vibetree_id",
+            vibe_id,
+            ";",
+            "set-option",
+            "-p",
+            "-t",
+            pane_id,
             "@vibetree_role",
-            ROLE_SHELL,
+            role,
         ])
-        .await?;
-        Ok(pane_id)
+        .await
+        .map(drop)
+    }
+
+    /// Kills one pane; a pane that is already gone is not an error.
+    pub async fn kill_pane(&self, pane_id: &str) -> Result<()> {
+        match self.run(["kill-pane", "-t", pane_id]).await {
+            Err(error) if !is_no_server(&error) && !error.to_string().contains("can't find") => {
+                Err(error)
+            }
+            _ => Ok(()),
+        }
     }
 
     pub async fn kill_session(&self, session: &str) -> Result<()> {

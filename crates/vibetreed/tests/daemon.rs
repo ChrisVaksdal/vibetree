@@ -361,3 +361,104 @@ async fn records_hook_events_for_claude_vibes() {
             .is_err()
     );
 }
+
+fn tmux(fixture: &Fixture, arguments: &[&str]) -> String {
+    let output = Command::new("tmux")
+        .args(["-L", &fixture.locations.tmux_socket])
+        .args(arguments)
+        .env_remove("TMUX")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "tmux {arguments:?}");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[tokio::test]
+async fn a_pane_borrowed_by_the_ui_stays_with_its_vibe() {
+    let fixture = fixture("borrowed");
+    let mut daemon = fixture.open();
+    let node = daemon
+        .spawn(spawn_request("work-force", "task"))
+        .await
+        .unwrap();
+    let home = node.tmux_session.clone().unwrap();
+    let pane = node.pane.clone().unwrap();
+
+    // What the UI does in swap mode: a placeholder goes home, the pane
+    // comes into the UI window.
+    let placeholder = tmux(
+        &fixture,
+        &[
+            "new-session",
+            "-d",
+            "-s",
+            "ui",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "sleep 600",
+        ],
+    );
+    tmux(
+        &fixture,
+        &["swap-pane", "-d", "-s", &pane, "-t", &placeholder],
+    );
+
+    let borrowed = find(&daemon, "work-force/task").await;
+    assert_eq!(borrowed.status, Some(VibeStatus::Running));
+    assert_eq!(borrowed.tmux_session.as_deref(), Some(home.as_str()));
+    assert_eq!(borrowed.pane.as_deref(), Some(pane.as_str()));
+    assert_eq!(
+        borrowed.worktree_tag,
+        Some(vibetree_core::WorktreeTag::Active)
+    );
+
+    // Stopping kills the pane in the UI window too.
+    daemon.stop(&path("work-force/task")).await.unwrap();
+    // (With no sessions left the server exits, so list-panes may fail.)
+    let output = Command::new("tmux")
+        .args(["-L", &fixture.locations.tmux_socket])
+        .args(["list-panes", "-a", "-F", "#{pane_id}"])
+        .output()
+        .unwrap();
+    let panes = String::from_utf8_lossy(&output.stdout);
+    assert!(!panes.lines().any(|line| line == pane), "{panes}");
+    assert_eq!(
+        find(&daemon, "work-force/task").await.status,
+        Some(VibeStatus::Dormant)
+    );
+}
+
+#[tokio::test]
+async fn tags_a_stopped_worktree_merged_only_after_new_work_lands() {
+    let fixture = fixture("tags");
+    let mut daemon = fixture.open();
+    let node = daemon
+        .spawn(spawn_request("work-force", "task"))
+        .await
+        .unwrap();
+    let worktree = node.worktree.unwrap().path;
+    daemon.stop(&path("work-force/task")).await.unwrap();
+    // No work yet: the branch tip is the default branch, but not "merged".
+    assert_eq!(
+        find(&daemon, "work-force/task").await.worktree_tag,
+        Some(vibetree_core::WorktreeTag::Stopped)
+    );
+
+    let mut daemon = fixture.open(); // a fresh tag cache
+    git(&worktree, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    git(
+        &fixture.root().join("web"),
+        &["merge", "-q", "--ff-only", "agent/task"],
+    );
+    assert_eq!(
+        find(&daemon, "work-force/task").await.worktree_tag,
+        Some(vibetree_core::WorktreeTag::Merged)
+    );
+    std::fs::write(worktree.join("draft.txt"), "x").unwrap();
+    daemon = fixture.open();
+    assert_eq!(
+        find(&daemon, "work-force/task").await.worktree_tag,
+        Some(vibetree_core::WorktreeTag::Dirty)
+    );
+}
