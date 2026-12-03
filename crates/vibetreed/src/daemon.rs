@@ -1339,7 +1339,7 @@ async fn bind_keys(tmux: &Tmux) -> Result<()> {
     let popup = format!(
         "[ -n '#{{@vibetree_config}}' ] || exit 0; \
          {tmux_command} display-popup -c '#{{client_name}}' -w 90% -h 85% -E \
-         \"{executable} -f '#{{@vibetree_config}}' ui --popup\""
+         \"{executable} -f '#{{@vibetree_config}}' ui --popup '#{{client_name}}'\""
     );
     tmux.bind("t", &["run-shell", "-b", &to_ui]).await?;
     tmux.bind("T", &["run-shell", "-b", &popup]).await

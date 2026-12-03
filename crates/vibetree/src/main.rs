@@ -4,13 +4,14 @@ mod hook;
 mod located;
 mod setup;
 mod tree_view;
+mod ui;
 mod vibes;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use vibetree_core::locations::Locations;
 use vibetree_core::protocol::Request;
 use vibetree_core::{Name, VibePath};
@@ -29,12 +30,23 @@ struct Arguments {
     #[arg(long, short, global = true)]
     file: Option<PathBuf>,
 
+    /// Without a command: open the UI in VibeTree's tmux server.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the UI in this terminal (`vibetree` alone opens it in tmux).
+    Ui {
+        /// How Enter shows a vibe. Default: swap inside VibeTree's tmux
+        /// server, switch elsewhere.
+        #[arg(long, value_enum)]
+        attach: Option<AttachModeArgument>,
+        /// Run as the popup of this tmux client (used by `prefix T`).
+        #[arg(long, value_name = "CLIENT")]
+        popup: Option<String>,
+    },
     /// Show the tree with statuses.
     #[command(alias = "list")]
     Ls,
@@ -93,6 +105,14 @@ enum Command {
     Hook,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum AttachModeArgument {
+    /// Swap the vibe's pane into the UI window, left of the tree.
+    Swap,
+    /// Switch the terminal to the vibe's own session.
+    Switch,
+}
+
 #[derive(Args)]
 struct Spawn {
     #[arg(value_parser = parse_vibe)]
@@ -149,7 +169,20 @@ fn main() -> ExitCode {
     }
     let arguments = Arguments::parse();
     let file = arguments.file.as_deref();
-    let result = match arguments.command {
+    let Some(command) = arguments.command else {
+        return exit(ui::launch(file).map(|()| ExitCode::SUCCESS));
+    };
+    let result = match command {
+        Command::Ui { attach, popup } => ui::run(
+            file,
+            ui::Options {
+                attach_mode: attach.map(|mode| match mode {
+                    AttachModeArgument::Swap => ui::AttachMode::Swap,
+                    AttachModeArgument::Switch => ui::AttachMode::Switch,
+                }),
+                popup_client: popup,
+            },
+        ),
         Command::Ls => vibes::list(file),
         Command::Start { vibe } => vibes::start(file, vibe),
         Command::Stop { vibe } => vibes::stop(file, vibe),

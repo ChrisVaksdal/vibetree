@@ -37,7 +37,7 @@ impl Session {
         })
     }
 
-    fn vibe(&self, request: &Request) -> Result<VibeNode> {
+    pub fn vibe(&self, request: &Request) -> Result<VibeNode> {
         match self.client.call(request)? {
             Response::Vibe(node) => Ok(node),
             other => Err(anyhow!("unexpected answer: {other:?}")),
@@ -59,7 +59,7 @@ pub fn parse_vibe(text: &str) -> Result<VibePath, String> {
         .map_err(|error| format!("{error}"))
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
@@ -206,25 +206,33 @@ fn attach_node(session: &Session, node: &VibeNode) -> Result<()> {
         .tmux_session
         .clone()
         .ok_or_else(|| anyhow!("{} has no tmux session", display(&node.path)))?;
-    let target = format!("={tmux_session}");
-    let socket = &session.info.tmux_socket;
+    attach_session(&session.info.tmux_socket, &format!("={tmux_session}"))
+}
 
-    // Inside VibeTree's own tmux server: switch instead of nesting.
-    if let Some(current) = std::env::var_os("TMUX") {
+/// Whether this process runs inside a pane of the tmux server `socket`.
+pub fn inside_server(socket: &str) -> bool {
+    std::env::var_os("TMUX").is_some_and(|current| {
         let current = current.to_string_lossy();
         let server = current.split(',').next().unwrap_or_default();
-        if Path::new(server).file_name().and_then(|name| name.to_str()) == Some(socket.as_str()) {
-            let status = Command::new("tmux")
-                .args(["-L", socket, "switch-client", "-t", &target])
-                .status()?;
-            if !status.success() {
-                bail!("tmux switch-client failed");
-            }
-            return Ok(());
+        Path::new(server).file_name().and_then(|name| name.to_str()) == Some(socket)
+    })
+}
+
+/// Shows `target` (a session or pane) in this terminal: switches the
+/// client when already inside VibeTree's server, else replaces this
+/// process with `tmux attach`, so tmux never nests.
+pub fn attach_session(socket: &str, target: &str) -> Result<()> {
+    if inside_server(socket) {
+        let status = Command::new("tmux")
+            .args(["-L", socket, "switch-client", "-t", target])
+            .status()?;
+        if !status.success() {
+            bail!("tmux switch-client failed");
         }
+        return Ok(());
     }
     let error = Command::new("tmux")
-        .args(["-L", socket, "attach-session", "-t", &target])
+        .args(["-L", socket, "attach-session", "-t", target])
         .env_remove("TMUX")
         .exec();
     Err(anyhow!("cannot run tmux: {error}"))
