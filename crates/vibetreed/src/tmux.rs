@@ -57,6 +57,7 @@ pub enum CompanionPlacement {
     Split,
 }
 
+#[derive(Clone, Copy)]
 pub struct NewSession<'a> {
     pub name: &'a str,
     pub vibe_id: &'a str,
@@ -188,16 +189,22 @@ impl Tmux {
         Ok(pane_id)
     }
 
-    /// Adds a companion shell to a session and returns its pane id.
+    /// Adds a companion shell to the session `shell.name` and returns its
+    /// pane id. A window gets `shell.window_name`.
     pub async fn add_companion(
         &self,
-        session: &str,
-        vibe_id: &str,
+        shell: &NewSession<'_>,
         main_pane: &str,
         placement: CompanionPlacement,
-        directory: &Path,
-        environment: &[(String, String)],
     ) -> Result<String> {
+        let NewSession {
+            name: session,
+            vibe_id,
+            directory,
+            environment,
+            command,
+            window_name,
+        } = *shell;
         let directory = directory.to_string_lossy().into_owned();
         let session_target = format!("={session}:");
         let mut arguments: Vec<String> = match placement {
@@ -207,7 +214,7 @@ impl Tmux {
                 "-t".into(),
                 session_target,
                 "-n".into(),
-                ROLE_SHELL.into(),
+                window_name.into(),
             ],
             CompanionPlacement::Split => vec![
                 "split-window".into(),
@@ -228,6 +235,7 @@ impl Tmux {
             arguments.push("-e".into());
             arguments.push(format!("{name}={value}"));
         }
+        arguments.extend(command.iter().cloned());
         let pane_id = self.run(&arguments).await?;
         self.tag_pane(&pane_id, vibe_id, ROLE_SHELL).await?;
         Ok(pane_id)

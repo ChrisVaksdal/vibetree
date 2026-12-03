@@ -18,7 +18,7 @@ pnpm = "/root/.local/share/pnpm/store"
 # Default for claude vibes in a repository.
 [companion_shell]
 location = "window"             # window | split | none
-environment = "host"            # host | container
+environment = "host"            # host | container (the vibe's container)
 
 # --- Repositories ------------------------------------------------------------
 
@@ -31,8 +31,8 @@ caches = ["pnpm"]
 
 [[repository]]
 name = "orbit-firmware"
-environment = { compose = "docker-compose.yml", service = "dev" }
-devices = ["/dev/ttyACM0"]
+environment = { image = "ghcr.io/orbit/firmware-dev:latest" }   # or { devcontainer = "path" }
+devices = ["/dev/ttyACM0"]      # image environments only; a devcontainer sets its own runArgs
 caches = ["cargo"]
 companion_shell = { location = "split" }
 

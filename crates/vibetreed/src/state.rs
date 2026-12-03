@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use vibetree_core::config::ShellLocation;
+use vibetree_core::config::{ShellEnvironment, ShellLocation};
 use vibetree_core::protocol::Worktree;
 use vibetree_core::{Name, Runner, VibePath, VibeStatus};
 
@@ -65,6 +65,11 @@ pub struct SpawnedSpec {
     /// First message for a `claude` runner. Only sent to a fresh session.
     pub prompt: Option<String>,
     pub companion_shell: ShellLocation,
+    #[serde(default)]
+    pub companion_environment: ShellEnvironment,
+    /// Runs in its own container rather than the repository's shared one.
+    #[serde(default)]
+    pub isolate: bool,
     /// Seconds since the Unix epoch.
     pub created: u64,
 }

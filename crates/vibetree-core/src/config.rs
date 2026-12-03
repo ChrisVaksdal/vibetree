@@ -62,9 +62,10 @@ pub enum ShellLocation {
     None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellEnvironment {
+    #[default]
     Host,
     Container,
 }
@@ -1191,9 +1192,8 @@ mod tests {
         let firmware = config.repository("orbit-firmware").unwrap();
         assert_eq!(
             firmware.environment,
-            EnvironmentSpec::Compose {
-                file: "docker-compose.yml".into(),
-                service: "dev".into()
+            EnvironmentSpec::Image {
+                image: "ghcr.io/orbit/firmware-dev:latest".into()
             }
         );
         assert_eq!(

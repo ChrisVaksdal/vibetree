@@ -1,5 +1,6 @@
 mod client;
 mod config_check;
+mod container;
 mod hook;
 mod located;
 mod mcp;
@@ -103,6 +104,15 @@ enum Command {
     /// The MCP server of an orchestrating vibe (run by Claude Code).
     #[command(hide = true)]
     Mcp,
+    /// Run a command in a vibe's container (run in the vibe's tmux pane).
+    #[command(hide = true, name = "container-exec")]
+    ContainerExec {
+        /// The daemon's container plan, as JSON.
+        plan: String,
+        /// The command; none for a shell.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Args)]
@@ -202,6 +212,7 @@ fn main() -> ExitCode {
         Command::Daemon(command) => daemon(file, command),
         Command::Hook => return hook::run(),
         Command::Mcp => return mcp::run(),
+        Command::ContainerExec { plan, command } => return exit(container::run(&plan, command)),
     };
     exit(result.map(|()| ExitCode::SUCCESS))
 }

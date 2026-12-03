@@ -387,6 +387,9 @@ fn describe(node: &VibeNode, caller: &VibePath) -> String {
         }
         _ => {}
     }
+    if node.container {
+        text.push_str("  (in a container)");
+    }
     if let Some(tag) = node.worktree_tag {
         let _ = write!(text, "  [{}]", format!("{tag:?}").to_lowercase());
     }
@@ -560,6 +563,7 @@ mod tests {
             pane: None,
             worktree_tag: None,
             always: false,
+            container: false,
         }
     }
 

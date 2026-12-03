@@ -47,17 +47,38 @@ pub async fn serve(daemon: Daemon) -> Result<()> {
     };
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // The container socket (DESIGN.md 3.8), once a container vibe needs it.
+    let mut container_socket = None;
+    let mut check_container_socket = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                let daemon = Arc::clone(&daemon);
-                let shutdown_sender = shutdown_sender.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = handle(stream, daemon, shutdown_sender).await {
-                        log(format!("connection: {error:#}"));
+                spawn_handler(stream, &daemon, &shutdown_sender);
+            }
+            _ = check_container_socket.tick(), if container_socket.is_none() => {
+                // Never wait for a long request here: try again later.
+                let Some(path) = daemon
+                    .try_lock()
+                    .ok()
+                    .and_then(|mut daemon| daemon.take_container_socket())
+                else {
+                    continue;
+                };
+                match bind(&path).await {
+                    Ok(listener) => {
+                        log(format!("serving containers on {}", path.display()));
+                        let daemon = Arc::clone(&daemon);
+                        let shutdown_sender = shutdown_sender.clone();
+                        tokio::spawn(async move {
+                            while let Ok((stream, _)) = listener.accept().await {
+                                spawn_handler(stream, &daemon, &shutdown_sender);
+                            }
+                        });
+                        container_socket = Some(path);
                     }
-                });
+                    Err(error) => log(format!("containers: {error:#}")),
+                }
             }
             _ = shutdown.changed() => break,
             _ = tokio::signal::ctrl_c() => break,
@@ -67,8 +88,25 @@ pub async fn serve(daemon: Daemon) -> Result<()> {
 
     supervisor.abort();
     let _ = std::fs::remove_file(&socket_path);
+    if let Some(path) = container_socket {
+        let _ = std::fs::remove_file(path);
+    }
     log("stopped; vibe sessions keep running in tmux");
     Ok(())
+}
+
+fn spawn_handler(
+    stream: UnixStream,
+    daemon: &Arc<Mutex<Daemon>>,
+    shutdown_sender: &watch::Sender<bool>,
+) {
+    let daemon = Arc::clone(daemon);
+    let shutdown_sender = shutdown_sender.clone();
+    tokio::spawn(async move {
+        if let Err(error) = handle(stream, daemon, shutdown_sender).await {
+            log(format!("connection: {error:#}"));
+        }
+    });
 }
 
 async fn bind(socket_path: &std::path::Path) -> Result<UnixListener> {

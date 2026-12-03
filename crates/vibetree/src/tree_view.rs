@@ -183,6 +183,9 @@ pub fn render(nodes: &[VibeNode], root: &Path, now: u64, color: bool) -> String 
             }
             _ => {}
         }
+        if node.container {
+            details.push("container".into());
+        }
         if node.always {
             details.push("always".into());
         }
@@ -229,6 +232,7 @@ mod tests {
             pane: None,
             worktree_tag: None,
             always: false,
+            container: false,
         }
     }
 

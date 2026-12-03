@@ -159,12 +159,38 @@ pub struct VibeNode {
     pub worktree_tag: Option<WorktreeTag>,
     /// Whether the daemon keeps this vibe running.
     pub always: bool,
+    /// Runs in a container rather than on the host.
+    #[serde(default)]
+    pub container: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worktree {
     pub path: PathBuf,
     pub branch: String,
+}
+
+/// How `vibetree container-exec` runs a vibe inside a container (DESIGN.md
+/// 3.8). The daemon writes it; host paths in the command and environment
+/// that lie under `claude_directory` or a mounted folder are translated to
+/// container paths once the container is up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerPlan {
+    /// The repository: `devcontainer up --workspace-folder`.
+    pub workspace: PathBuf,
+    /// A devcontainer.json, or a generated one that replaces it.
+    pub config: PathBuf,
+    pub override_config: bool,
+    /// Set for a vibe with its own container; empty for the repository's
+    /// shared one, which is the container `devcontainer` itself would pick.
+    pub id_labels: Vec<String>,
+    /// `--mount` values, applied when the container is created.
+    pub mounts: Vec<String>,
+    /// The host's Claude configuration folder, which the container mounts.
+    pub claude_directory: PathBuf,
+    /// Host directory the command runs in.
+    pub directory: PathBuf,
+    pub environment: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -221,6 +247,7 @@ mod tests {
             pane: None,
             worktree_tag: None,
             always: true,
+            container: false,
         });
         let json = serde_json::to_string(&response).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);

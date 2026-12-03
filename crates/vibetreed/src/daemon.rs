@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use vibetree_core::config::{
-    Config, DEFAULT_BRANCH_PREFIX, Prompt, Repository, RepositoryChoice, ShellLocation,
-    StartPolicy, Template,
+    Config, DEFAULT_BRANCH_PREFIX, Prompt, Repository, RepositoryChoice, ShellEnvironment,
+    ShellLocation, StartPolicy, Template,
 };
 use vibetree_core::locations::Locations;
 use vibetree_core::protocol::{
@@ -19,7 +19,10 @@ use vibetree_core::{
     Name, Runner, VibeId, VibePath, VibeStatus, WorktreeTag, name, ui_session_name,
 };
 
+mod container;
 mod orchestration;
+
+use container::ContainerSocket;
 
 use crate::git;
 use crate::state::{STATE_FILE_NAME, SpawnedSpec, State, VibeRecord, now};
@@ -61,6 +64,7 @@ pub struct Daemon {
     published_badge: Option<String>,
     /// Whether panes from older versions have been tagged (once per run).
     panes_tagged: bool,
+    container_socket: ContainerSocket,
 }
 
 /// The effective definition of a vibe, declared or spawned.
@@ -77,6 +81,9 @@ struct Spec {
     prompt: Option<Prompt>,
     arguments: Vec<String>,
     companion_shell: ShellLocation,
+    companion_environment: ShellEnvironment,
+    /// Own container instead of the repository's shared one.
+    isolate: bool,
     worktree: Option<Worktree>,
     /// Subtrees it may control through MCP (declared vibes only).
     orchestrates: Vec<VibePath>,
@@ -172,6 +179,7 @@ impl Daemon {
             worktree_tags: Mutex::new(HashMap::new()),
             published_badge: None,
             panes_tagged: false,
+            container_socket: ContainerSocket::default(),
         })
     }
 
@@ -252,6 +260,9 @@ impl Daemon {
                 .repository
                 .as_ref()
                 .and_then(|name| self.config.repository(name.as_str()));
+            let companion = self
+                .config
+                .companion_shell(vibe.companion_shell, repository);
             return Some(Spec {
                 path: path.clone(),
                 origin: Origin::Declared,
@@ -262,10 +273,9 @@ impl Daemon {
                 start: vibe.start,
                 prompt: vibe.prompt.clone(),
                 arguments: vibe.arguments.clone(),
-                companion_shell: self
-                    .config
-                    .companion_shell(vibe.companion_shell, repository)
-                    .location,
+                companion_shell: companion.location,
+                companion_environment: companion.environment,
+                isolate: false,
                 worktree: record.and_then(|record| record.worktree.clone()),
                 orchestrates: vibe.orchestrates.clone(),
             });
@@ -283,6 +293,8 @@ impl Daemon {
             prompt: spawned.prompt.clone().map(Prompt::Text),
             arguments: spawned.arguments.clone(),
             companion_shell: spawned.companion_shell,
+            companion_environment: spawned.companion_environment,
+            isolate: spawned.isolate,
             worktree: record.worktree.clone(),
             orchestrates: Vec::new(),
         })
@@ -399,6 +411,7 @@ impl Daemon {
             pane: live.main.map(|pane| pane.pane_id.clone()),
             worktree_tag: None,
             always: spec.start == StartPolicy::Always,
+            container: spec.runner.is_some() && self.environment(spec).is_container(),
         }
     }
 
@@ -426,6 +439,8 @@ impl Daemon {
             pane: live.shell.map(|pane| pane.pane_id.clone()),
             worktree_tag: None,
             always: false,
+            container: spec.companion_environment == ShellEnvironment::Container
+                && self.environment(spec).is_container(),
         }
     }
 
@@ -705,6 +720,7 @@ impl Daemon {
             self.tag_older_panes().await?;
             self.configure_existing_sessions().await;
             self.repair_repositories().await;
+            self.prepare_bridge_if_used();
             self.panes_tagged = true;
         }
         self.supervise().await?;
@@ -751,7 +767,10 @@ impl Daemon {
             record.claude_session = Some(session);
             changed = true;
         }
-        if let Some(transcript) = event.transcript_path
+        let transcript = event
+            .transcript_path
+            .map(|path| host_transcript(path, self.claude_directory.as_deref()));
+        if let Some(transcript) = transcript
             && record.transcript.as_ref() != Some(&transcript)
         {
             record.transcript = Some(transcript);
@@ -791,18 +810,36 @@ impl Daemon {
 
         let id = self.vibe_id(path);
         let session = self.free_session_name(&panes, path, &id);
+
+        // In a container, hooks and the MCP server reach the daemon through
+        // the bridge folder, and the pane runs `vibetree container-exec`.
+        let resolved = self.environment(&spec);
+        let (executable, socket) = if resolved.is_container() {
+            let bridge = self.bridge()?;
+            (bridge.executable, bridge.socket)
+        } else {
+            (vibetree_executable(), self.socket_path.clone())
+        };
         let environment = vec![
             ("VIBETREE_VIBE_ID".to_owned(), id.clone()),
             (
                 "VIBETREE_SOCKET".to_owned(),
-                self.socket_path.to_string_lossy().into_owned(),
+                socket.to_string_lossy().into_owned(),
             ),
             (
                 "VIBETREE_TMUX_SOCKET".to_owned(),
                 self.tmux.socket().to_owned(),
             ),
         ];
-        let command = self.command(&spec, &runner)?;
+        let mut command = self.command(&spec, &runner, &executable, &socket)?;
+        let mut companion_command = Vec::new();
+        if resolved.is_container() {
+            let plan = self.container_plan(&spec, &resolved, &directory, &environment)?;
+            command = container_command(&plan, &command)?;
+            if spec.companion_environment == ShellEnvironment::Container {
+                companion_command = container_command(&plan, &[])?;
+            }
+        }
         let window_name = path
             .name()
             .map_or("stem".to_owned(), |name| name.to_string());
@@ -831,12 +868,16 @@ impl Daemon {
             if let Err(error) = self
                 .tmux
                 .add_companion(
-                    &session,
-                    &id,
+                    &NewSession {
+                        name: &session,
+                        vibe_id: &id,
+                        directory: &directory,
+                        environment: &environment,
+                        command: &companion_command,
+                        window_name: ROLE_SHELL,
+                    },
                     &main_pane,
                     placement,
-                    &directory,
-                    &environment,
                 )
                 .await
             {
@@ -894,7 +935,13 @@ impl Daemon {
 
     /// The command line for a runner. `claude` gets a fixed session id, so it
     /// can be resumed after the session ends or the machine reboots.
-    fn command(&mut self, spec: &Spec, runner: &Runner) -> Result<Vec<String>> {
+    fn command(
+        &mut self,
+        spec: &Spec,
+        runner: &Runner,
+        executable: &Path,
+        socket: &Path,
+    ) -> Result<Vec<String>> {
         match runner {
             Runner::Shell => Ok(Vec::new()),
             Runner::Command { command } => Ok(vec!["sh".into(), "-c".into(), command.clone()]),
@@ -924,7 +971,7 @@ impl Daemon {
                     let id = self.vibe_id(&spec.path);
                     command.extend([
                         "--mcp-config".to_owned(),
-                        mcp_config(&id, &self.socket_path),
+                        mcp_config(&id, socket, executable),
                         "--allowedTools".to_owned(),
                         READ_ONLY_TOOLS
                             .iter()
@@ -934,7 +981,7 @@ impl Daemon {
                     ]);
                 }
                 command.extend(["--name".to_owned(), display_name]);
-                command.extend(["--settings".to_owned(), hook_settings()]);
+                command.extend(["--settings".to_owned(), hook_settings(executable)]);
                 command.extend(spec.arguments.iter().cloned());
                 if !resumable && let Some(prompt) = &spec.prompt {
                     command.push(self.prompt_text(prompt)?);
@@ -1135,10 +1182,9 @@ impl Daemon {
         let repository = repository_name
             .as_ref()
             .and_then(|name| self.config.repository(name.as_str()));
-        let companion_shell = self
+        let companion = self
             .config
-            .companion_shell(template.companion_shell, repository)
-            .location;
+            .companion_shell(template.companion_shell, repository);
         self.state.vibes.insert(
             path.clone(),
             VibeRecord {
@@ -1148,7 +1194,9 @@ impl Daemon {
                     directory,
                     arguments: template.arguments.clone(),
                     prompt,
-                    companion_shell,
+                    companion_shell: companion.location,
+                    companion_environment: companion.environment,
+                    isolate: template.isolate,
                     created: now(),
                 }),
                 base_commit: match &worktree {
@@ -1221,13 +1269,10 @@ impl Daemon {
         if !template.repositories.allows(&repository_name) {
             bail!("the template does not allow repository {repository_name}");
         }
-        let companion_shell = self
-            .config
-            .companion_shell(
-                template.companion_shell,
-                self.config.repository(repository_name.as_str()),
-            )
-            .location;
+        let companion = self.config.companion_shell(
+            template.companion_shell,
+            self.config.repository(repository_name.as_str()),
+        );
         self.state.vibes.insert(
             path.clone(),
             VibeRecord {
@@ -1237,7 +1282,9 @@ impl Daemon {
                     directory: worktree_path.clone(),
                     arguments: template.arguments.clone(),
                     prompt: None,
-                    companion_shell,
+                    companion_shell: companion.location,
+                    companion_environment: companion.environment,
+                    isolate: template.isolate,
                     created: now(),
                 }),
                 worktree: Some(Worktree {
@@ -1311,6 +1358,9 @@ impl Daemon {
             self.kill(path).await?;
         }
 
+        if let Some(note) = self.remove_own_container(&spec).await {
+            notes.push(note);
+        }
         self.state.vibes.remove(path);
         self.save()?;
         log(format!("removed {}", self.vibe_id(path)));
@@ -1506,12 +1556,12 @@ pub const READ_ONLY_TOOLS: [&str; 4] = [
 
 /// `--mcp-config` JSON for an orchestrating vibe: `vibetree mcp`, told who
 /// it serves and where the daemon is.
-pub fn mcp_config(vibe_id: &str, socket: &Path) -> String {
+pub fn mcp_config(vibe_id: &str, socket: &Path, executable: &Path) -> String {
     serde_json::json!({
         "mcpServers": {
             "vibetree": {
                 "type": "stdio",
-                "command": vibetree_executable(),
+                "command": executable,
                 "args": ["mcp"],
                 "env": {
                     "VIBETREE_VIBE_ID": vibe_id,
@@ -1523,6 +1573,24 @@ pub fn mcp_config(vibe_id: &str, socket: &Path) -> String {
     .to_string()
 }
 
+/// The pane command for a vibe in a container: the host's `vibetree`
+/// starts the container, then runs `command` inside it (a shell if empty).
+fn container_command(
+    plan: &vibetree_core::protocol::ContainerPlan,
+    command: &[String],
+) -> Result<Vec<String>> {
+    let mut wrapped = vec![
+        vibetree_executable().to_string_lossy().into_owned(),
+        "container-exec".to_owned(),
+        serde_json::to_string(plan)?,
+    ];
+    if !command.is_empty() {
+        wrapped.push("--".to_owned());
+        wrapped.extend(command.iter().cloned());
+    }
+    Ok(wrapped)
+}
+
 /// Single-quotes a string for `sh -c`.
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
@@ -1531,11 +1599,8 @@ fn shell_quote(text: &str) -> String {
 /// `--settings` JSON that sends every relevant hook to `vibetree hook`.
 /// Passed per session, so the user's own settings stay untouched; Claude
 /// Code adds these hooks to the user's own.
-pub fn hook_settings() -> String {
-    let command = format!(
-        "{} hook",
-        shell_quote(&vibetree_executable().to_string_lossy())
-    );
+pub fn hook_settings(executable: &Path) -> String {
+    let command = format!("{} hook", shell_quote(&executable.to_string_lossy()));
     let handlers = serde_json::json!([{ "hooks": [{ "type": "command", "command": command }] }]);
     let hooks: serde_json::Map<String, serde_json::Value> = HOOK_EVENTS
         .iter()
@@ -1552,6 +1617,30 @@ fn read_config(path: &Path) -> Result<(Config, Option<SystemTime>)> {
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let config = Config::parse(&text).map_err(|error| anyhow!("{}:\n{error}", path.display()))?;
     Ok((config, modified))
+}
+
+/// A transcript path as the host sees it. Hooks in a container report the
+/// container's path into the shared Claude folder; the part from
+/// `projects/` on is the same on both sides.
+fn host_transcript(path: PathBuf, claude_directory: Option<&Path>) -> PathBuf {
+    let Some(claude_directory) = claude_directory else {
+        return path;
+    };
+    if path.starts_with(claude_directory) {
+        return path;
+    }
+    let components: Vec<_> = path.components().collect();
+    match components
+        .iter()
+        .rposition(|component| component.as_os_str() == "projects")
+    {
+        Some(index) => components[index..]
+            .iter()
+            .fold(claude_directory.to_path_buf(), |host, component| {
+                host.join(component)
+            }),
+        None => path,
+    }
 }
 
 /// `stem` for the stem, the path otherwise.
@@ -1578,6 +1667,22 @@ pub fn host_name() -> Name {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_transcripts_map_to_the_host_claude_folder() {
+        let host = Path::new("/home/me/.claude");
+        assert_eq!(
+            host_transcript(
+                PathBuf::from("/home/ubuntu/.claude/projects/-workspaces-web/abc.jsonl"),
+                Some(host)
+            ),
+            PathBuf::from("/home/me/.claude/projects/-workspaces-web/abc.jsonl")
+        );
+        let on_host = PathBuf::from("/home/me/.claude/projects/-home-me-web/abc.jsonl");
+        assert_eq!(host_transcript(on_host.clone(), Some(host)), on_host);
+        let elsewhere = PathBuf::from("/tmp/t.jsonl");
+        assert_eq!(host_transcript(elsewhere.clone(), Some(host)), elsewhere);
+    }
 
     fn event(name: &str, notification_type: Option<&str>) -> HookEvent {
         HookEvent {
@@ -1699,7 +1804,8 @@ mod tests {
 
     #[test]
     fn hook_settings_register_every_event_quietly() {
-        let settings: serde_json::Value = serde_json::from_str(&hook_settings()).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(&hook_settings(Path::new("vibetree"))).unwrap();
         for event in HOOK_EVENTS {
             let command = settings["hooks"][event][0]["hooks"][0]["command"]
                 .as_str()

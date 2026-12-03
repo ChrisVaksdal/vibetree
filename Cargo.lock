@@ -1135,6 +1135,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ratatui",
+ "serde",
  "serde_json",
  "tempfile",
  "toml_edit",
