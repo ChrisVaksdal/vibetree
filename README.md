@@ -52,6 +52,7 @@ Vibe paths look like `experts/web-expert`; `/` is the stem. The daemon starts on
 | `X` | Remove a spawned vibe and its worktree (asks first) |
 | `p` | Pin: keep a live preview of the vibe in the side column |
 | `a` | Switch attach mode |
+| `Ctrl-L` | Redraw the whole screen |
 | `q` | Quit (vibes keep running) |
 
 Two attach modes, both prototypes (see DESIGN.md 3.2):

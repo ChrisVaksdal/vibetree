@@ -38,10 +38,13 @@ impl Tmux {
             .to_owned())
     }
 
-    /// The visible screen of a pane, without trailing blank lines.
+    /// The visible screen of a pane, made safe to draw (see [`plain`]).
     pub fn capture(&self, pane: &str) -> String {
-        self.run(&["capture-pane", "-p", "-J", "-t", pane])
-            .unwrap_or_default()
+        plain(
+            &self
+                .run(&["capture-pane", "-p", "-J", "-t", pane])
+                .unwrap_or_default(),
+        )
     }
 
     /// Types `text` into a pane and presses Enter.
@@ -183,5 +186,58 @@ impl Slot {
     pub fn close(mut self, tmux: &Tmux) {
         let _ = self.give_back(tmux);
         let _ = tmux.run(&["kill-pane", "-t", &self.placeholder]);
+    }
+}
+
+/// Text whose width every terminal agrees on.
+///
+/// The preview is drawn by ratatui, which updates only the cells that
+/// changed. If ratatui and the terminal count a character's width
+/// differently, the cursor drifts, updates land in the wrong cells, and
+/// characters stay on screen that ratatui believes are blank. The usual
+/// culprits in Claude's screen are emoji with a variation selector
+/// (U+FE0F turns a one-column `⚙` into a two-column one in some terminals
+/// only) and joined emoji. Those marks are dropped, tabs are expanded and
+/// control characters removed.
+pub fn plain(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut column = 0;
+        for character in line.chars() {
+            match character {
+                '\t' => {
+                    let spaces = 8 - column % 8;
+                    result.extend(std::iter::repeat_n(' ', spaces));
+                    column += spaces;
+                }
+                // Variation selectors, zero-width joiner and spaces,
+                // direction marks, the byte order mark.
+                '\u{FE00}'..='\u{FE0F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+                | '\u{E0100}'..='\u{E01EF}' => {}
+                character if character.is_control() => {}
+                character => {
+                    result.push(character);
+                    column += 1;
+                }
+            }
+        }
+        result.push('\n');
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain;
+
+    #[test]
+    fn drops_marks_that_make_widths_ambiguous() {
+        assert_eq!(plain("\u{2699}\u{FE0F} gear"), "\u{2699} gear\n");
+        assert_eq!(plain("a\u{200D}b\u{1b}c"), "abc\n");
+        assert_eq!(plain("ab\tc"), "ab      c\n");
+        assert_eq!(plain("✅ ok\n❯ "), "✅ ok\n❯ \n");
     }
 }

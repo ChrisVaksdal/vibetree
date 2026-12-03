@@ -147,6 +147,8 @@ pub struct App {
     previews: Vec<(VibePath, String)>,
     last_refresh: Option<Instant>,
     attach_after_exit: Option<String>,
+    /// Redraw every cell on the next frame, not only the changed ones.
+    repaint: bool,
     quit: bool,
 }
 
@@ -178,6 +180,7 @@ impl App {
             previews: Vec::new(),
             last_refresh: None,
             attach_after_exit: None,
+            repaint: false,
             quit: false,
         };
         app.refresh();
@@ -186,6 +189,9 @@ impl App {
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         while !self.quit {
+            if std::mem::take(&mut self.repaint) {
+                terminal.clear()?;
+            }
             terminal.draw(|frame| view::draw(frame, self))?;
             if let Some(pending) = self.pending.take() {
                 self.execute(pending);
@@ -352,6 +358,7 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Esc if self.is_popup() => self.quit = true,
             KeyCode::Char('c') if control => self.quit = true,
+            KeyCode::Char('l') if control => self.repaint = true,
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Char('n') => self.jump_to_waiting(),
