@@ -350,6 +350,30 @@ async fn status_ages_survive_a_daemon_restart() {
 }
 
 #[tokio::test]
+async fn panes_from_older_versions_get_their_start_time() {
+    let fixture = fixture("older-age");
+    let mut daemon = fixture.open();
+    daemon.start(&path("console")).await.unwrap();
+    let started = find(&daemon, "console").await.status_since.unwrap();
+    let pane = find(&daemon, "console").await.pane.unwrap();
+    // As older versions left it: no start time on the pane.
+    tmux(
+        &fixture,
+        &["set-option", "-p", "-u", "-t", &pane, "@vibetree_started"],
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+
+    let mut daemon = fixture.open();
+    daemon.tick().await.unwrap();
+    let recovered = find(&daemon, "console").await.status_since.unwrap();
+    // From the process's elapsed time, which `ps` rounds to whole seconds.
+    assert!(
+        recovered.abs_diff(started) <= 1,
+        "started {started}, recovered {recovered}"
+    );
+}
+
+#[tokio::test]
 async fn records_hook_events_for_claude_vibes() {
     use vibetree_core::protocol::HookEvent;
 

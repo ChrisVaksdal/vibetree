@@ -62,7 +62,8 @@ pub struct Daemon {
     observed: Mutex<HashMap<VibePath, (VibeStatus, u64)>>,
     worktree_tags: Mutex<HashMap<VibePath, (WorktreeTag, Instant)>>,
     published_badge: Option<String>,
-    /// Whether panes from older versions have been tagged (once per run).
+    /// Whether panes from older versions have been tagged and given their
+    /// start time (once per run).
     panes_tagged: bool,
     container_socket: ContainerSocket,
     /// The feedback ledger, shared by every vibetree on the machine.
@@ -615,6 +616,33 @@ impl Daemon {
         Ok(())
     }
 
+    /// Panes made before `@vibetree_started` existed get it from their
+    /// process's start time, so a daemon restart after an upgrade does not
+    /// reset their status age. A pane in a container then counts its
+    /// container's preparation as running.
+    async fn record_older_start_times(&self) -> Result<()> {
+        for pane in self.tmux.panes().await? {
+            if pane.vibe_id.is_empty() || pane.role.is_empty() || pane.dead {
+                continue;
+            }
+            if pane.started.is_some() {
+                continue;
+            }
+            let Some(process) = pane.process else {
+                continue;
+            };
+            let Some(started) = process_started(process).await else {
+                continue;
+            };
+            self.tmux.set_started(&pane.pane_id, started).await?;
+            log(format!(
+                "recorded the start time of pane {} of {}",
+                pane.pane_id, pane.vibe_id
+            ));
+        }
+        Ok(())
+    }
+
     /// Undoes `--relative-paths` worktrees from older versions, which made
     /// git before 2.48 (as in Ubuntu 24.04 devcontainers) refuse the
     /// repository. See [`git::drop_relative_worktrees_extension`].
@@ -735,6 +763,7 @@ impl Daemon {
     pub async fn tick(&mut self) -> Result<()> {
         if !self.panes_tagged {
             self.tag_older_panes().await?;
+            self.record_older_start_times().await?;
             self.configure_existing_sessions().await;
             self.repair_repositories().await;
             self.prepare_bridge_if_used();
@@ -1670,6 +1699,21 @@ pub fn mcp_config(vibe_id: &str, socket: &Path, executable: &Path) -> String {
 
 /// The pane command for a vibe in a container: the host's `vibetree`
 /// starts the container, then runs `command` inside it (a shell if empty).
+/// When a process started, in seconds since the Unix epoch, from its
+/// elapsed time as `ps` reports it. None when `ps` cannot tell.
+async fn process_started(process: u32) -> Option<u64> {
+    let output = tokio::process::Command::new("ps")
+        .args(["-o", "etimes=", "-p", &process.to_string()])
+        .output()
+        .await
+        .ok()?;
+    let elapsed: u64 = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .ok()?;
+    Some(now().saturating_sub(elapsed))
+}
+
 fn container_command(
     plan: &vibetree_core::protocol::ContainerPlan,
     command: &[String],

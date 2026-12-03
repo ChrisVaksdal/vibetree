@@ -305,6 +305,21 @@ impl Tmux {
         .map(drop)
     }
 
+    /// Records when a pane's runner started, for panes made by versions
+    /// that did not.
+    pub async fn set_started(&self, pane_id: &str, started: u64) -> Result<()> {
+        self.run([
+            "set-option",
+            "-p",
+            "-t",
+            pane_id,
+            STARTED_OPTION,
+            &started.to_string(),
+        ])
+        .await
+        .map(drop)
+    }
+
     /// Gives a pane from an older version its pane-level vibe id, and its
     /// session the home mark. Its session still holds the id at this point.
     pub async fn tag_older_pane(&self, pane: &Pane) -> Result<()> {
