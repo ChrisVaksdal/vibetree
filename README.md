@@ -61,7 +61,7 @@ Vibe paths look like `experts/web-expert`; `/` is the stem. The daemon starts on
 | `Enter` | Open the selected vibe, starting it first if needed |
 | `t` | Open its companion shell |
 | `n` | Next vibe that needs input |
-| `m` | Type a line into the selected vibe |
+| `m` | Send a line to the selected vibe (refused while it waits for you) |
 | `s` | Spawn a vibe under the selected one |
 | `S` / `x` | Start / stop |
 | `X` | Remove a spawned vibe and its worktree (asks first) |
