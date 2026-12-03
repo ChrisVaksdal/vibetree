@@ -1,0 +1,253 @@
+//! Thin wrapper around the `tmux` command line, on VibeTree's own tmux
+//! server (`tmux -L <socket>`).
+//!
+//! Sessions and panes are tagged with user options so the daemon can find
+//! them again after a restart:
+//! - session option `@vibetree_id`: the full vibe id
+//! - pane option `@vibetree_role`: `main` or `shell`
+//!
+//! Panes are always addressed by id (`%3`), never by window index, because
+//! the user's tmux.conf may change `base-index`.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use tokio::process::Command;
+
+pub const ROLE_MAIN: &str = "main";
+pub const ROLE_SHELL: &str = "shell";
+
+/// Environment variables that must not leak from the daemon's own
+/// environment into vibe sessions.
+const SCRUBBED_VARIABLES: [&str; 4] = ["TMUX", "TMUX_PANE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"];
+
+#[derive(Debug, Clone)]
+pub struct Tmux {
+    socket: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pane {
+    pub session: String,
+    /// Empty when the session is not a vibe session.
+    pub vibe_id: String,
+    /// Empty when the pane was not created by VibeTree.
+    pub role: String,
+    pub pane_id: String,
+    pub dead: bool,
+    pub dead_status: Option<i32>,
+}
+
+/// Where the companion shell goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompanionPlacement {
+    Window,
+    Split,
+}
+
+pub struct NewSession<'a> {
+    pub name: &'a str,
+    pub vibe_id: &'a str,
+    pub directory: &'a Path,
+    pub environment: &'a [(String, String)],
+    /// Empty: the user's default shell.
+    pub command: &'a [String],
+    pub window_name: &'a str,
+}
+
+impl Tmux {
+    pub fn new(socket: impl Into<String>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    pub fn socket(&self) -> &str {
+        &self.socket
+    }
+
+    async fn run<I, S>(&self, arguments: I) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let mut command = Command::new("tmux");
+        command.arg("-L").arg(&self.socket).args(arguments);
+        for variable in SCRUBBED_VARIABLES {
+            command.env_remove(variable);
+        }
+        let output = command.output().await.context("cannot run tmux")?;
+        if !output.status.success() {
+            bail!("tmux: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned())
+    }
+
+    /// All panes on the server. Empty when no server is running.
+    pub async fn panes(&self) -> Result<Vec<Pane>> {
+        // The pane id goes last: it is never empty, so trimming the output
+        // cannot drop an empty trailing field.
+        const FORMAT: &str = "#{session_name}\t#{@vibetree_id}\t#{@vibetree_role}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_id}";
+        let output = match self.run(["list-panes", "-a", "-F", FORMAT]).await {
+            Ok(output) => output,
+            Err(error) if is_no_server(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        Ok(output
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                let [session, vibe_id, role, dead, dead_status, pane_id] = fields.as_slice() else {
+                    return None;
+                };
+                Some(Pane {
+                    session: (*session).to_owned(),
+                    vibe_id: (*vibe_id).to_owned(),
+                    role: (*role).to_owned(),
+                    pane_id: (*pane_id).to_owned(),
+                    dead: *dead == "1",
+                    dead_status: dead_status.parse().ok(),
+                })
+            })
+            .collect())
+    }
+
+    /// Creates a detached session and returns the id of its pane.
+    ///
+    /// `remain-on-exit` is set server-wide in the same tmux invocation, so
+    /// even a command that exits at once leaves its pane and exit status.
+    pub async fn new_session(&self, session: &NewSession<'_>) -> Result<String> {
+        let mut arguments: Vec<String> = [
+            "start-server",
+            ";",
+            "set-option",
+            "-gw",
+            "remain-on-exit",
+            "on",
+            ";",
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-s",
+            session.name,
+            "-n",
+            session.window_name,
+            "-c",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        arguments.push(session.directory.to_string_lossy().into_owned());
+        for (name, value) in session.environment {
+            arguments.push("-e".into());
+            arguments.push(format!("{name}={value}"));
+        }
+        arguments.extend(session.command.iter().cloned());
+
+        let pane_id = self.run(&arguments).await?;
+        // Without -p or -w, set-option on a pane target sets the option of
+        // the pane's session. (`=name` is not accepted here: set-option
+        // takes a pane target.)
+        self.run([
+            "set-option",
+            "-t",
+            &pane_id,
+            "@vibetree_id",
+            session.vibe_id,
+        ])
+        .await?;
+        self.run([
+            "set-option",
+            "-p",
+            "-t",
+            &pane_id,
+            "@vibetree_role",
+            ROLE_MAIN,
+        ])
+        .await?;
+        Ok(pane_id)
+    }
+
+    /// Adds a companion shell to a session and returns its pane id.
+    pub async fn add_companion(
+        &self,
+        session: &str,
+        main_pane: &str,
+        placement: CompanionPlacement,
+        directory: &Path,
+        environment: &[(String, String)],
+    ) -> Result<String> {
+        let directory = directory.to_string_lossy().into_owned();
+        let session_target = format!("={session}:");
+        let mut arguments: Vec<String> = match placement {
+            CompanionPlacement::Window => vec![
+                "new-window".into(),
+                "-d".into(),
+                "-t".into(),
+                session_target,
+                "-n".into(),
+                ROLE_SHELL.into(),
+            ],
+            CompanionPlacement::Split => vec![
+                "split-window".into(),
+                "-d".into(),
+                "-h".into(),
+                "-t".into(),
+                main_pane.into(),
+            ],
+        };
+        arguments.extend([
+            "-P".into(),
+            "-F".into(),
+            "#{pane_id}".into(),
+            "-c".into(),
+            directory,
+        ]);
+        for (name, value) in environment {
+            arguments.push("-e".into());
+            arguments.push(format!("{name}={value}"));
+        }
+        let pane_id = self.run(&arguments).await?;
+        self.run([
+            "set-option",
+            "-p",
+            "-t",
+            &pane_id,
+            "@vibetree_role",
+            ROLE_SHELL,
+        ])
+        .await?;
+        Ok(pane_id)
+    }
+
+    pub async fn kill_session(&self, session: &str) -> Result<()> {
+        let target = format!("={session}");
+        match self.run(["kill-session", "-t", &target]).await {
+            Ok(_) => Ok(()),
+            Err(error) if is_no_server(&error) || error.to_string().contains("can't find") => {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn capture(&self, pane_id: &str) -> Result<String> {
+        self.run(["capture-pane", "-p", "-t", pane_id]).await
+    }
+
+    pub async fn kill_server(&self) -> Result<()> {
+        match self.run(["kill-server"]).await {
+            Err(error) if !is_no_server(&error) => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn is_no_server(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    message.contains("no server running") || message.contains("error connecting to")
+}

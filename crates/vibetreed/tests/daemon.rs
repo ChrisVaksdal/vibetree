@@ -1,0 +1,311 @@
+//! Integration tests against real tmux and git, each on its own tmux server
+//! and in its own temporary directory. Runners are `command` and `shell`
+//! only, so no Claude session is ever started.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tempfile::TempDir;
+use vibetree_core::locations::Locations;
+use vibetree_core::protocol::{Origin, SpawnRequest, VibeNode};
+use vibetree_core::{Name, VibePath, VibeStatus};
+use vibetreed::daemon::Daemon;
+use vibetreed::tmux::Tmux;
+
+struct Fixture {
+    directory: TempDir,
+    locations: Locations,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = Command::new("tmux")
+            .args(["-L", &self.locations.tmux_socket, "kill-server"])
+            .output();
+    }
+}
+
+fn git(directory: &Path, arguments: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(arguments)
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {arguments:?}");
+}
+
+const CONFIG: &str = r#"
+[vibetree]
+name = "test"
+root = "."
+
+[[repository]]
+name = "web"
+
+[[vibe]]
+name = "work-force"
+template = { runner = "command", command = "echo working; exec sleep 600", repositories = ["web"] }
+
+[[vibe]]
+name = "watchers"
+template = { runner = "command", command = "exit 0", worktree = false }
+
+[[vibe]]
+name = "failing"
+runner = "command"
+command = "exit 7"
+
+[[vibe]]
+name = "console"
+runner = "shell"
+repository = "web"
+"#;
+
+fn fixture(name: &str) -> Fixture {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("web");
+    std::fs::create_dir(&repository).unwrap();
+    git(&repository, &["init", "-q", "-b", "main"]);
+    git(
+        &repository,
+        &["commit", "-q", "--allow-empty", "-m", "init"],
+    );
+    std::fs::write(directory.path().join("vibetree.toml"), CONFIG).unwrap();
+    let locations = Locations {
+        runtime: directory.path().join("run"),
+        state: directory.path().join("state"),
+        tmux_socket: format!("vt-test-{name}-{}", std::process::id()),
+    };
+    Fixture {
+        directory,
+        locations,
+    }
+}
+
+impl Fixture {
+    fn root(&self) -> PathBuf {
+        self.directory.path().canonicalize().unwrap()
+    }
+
+    fn open(&self) -> Daemon {
+        Daemon::open(
+            &self.directory.path().join("vibetree.toml"),
+            &self.locations,
+            Name::new("testhost").unwrap(),
+        )
+        .unwrap()
+    }
+}
+
+fn path(value: &str) -> VibePath {
+    value.parse().unwrap()
+}
+
+fn spawn_request(parent: &str, name: &str) -> SpawnRequest {
+    SpawnRequest {
+        parent: path(parent),
+        name: Name::new(name).unwrap(),
+        repository: None,
+        branch: None,
+        base: None,
+        prompt: None,
+    }
+}
+
+async fn find(daemon: &Daemon, vibe: &str) -> VibeNode {
+    daemon
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|node| node.path == path(vibe))
+        .unwrap_or_else(|| panic!("{vibe} not listed"))
+}
+
+/// Waits until a short-lived command has exited.
+async fn settle() {
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+}
+
+#[tokio::test]
+async fn lists_declared_tree_in_order() {
+    let fixture = fixture("list");
+    let daemon = fixture.open();
+    let paths: Vec<String> = daemon
+        .list()
+        .await
+        .unwrap()
+        .iter()
+        .map(|node| node.path.to_string())
+        .collect();
+    assert_eq!(paths, ["", "work-force", "watchers", "failing", "console"]);
+    let failing = find(&daemon, "failing").await;
+    assert_eq!(failing.status, Some(VibeStatus::Dormant));
+    assert_eq!(find(&daemon, "work-force").await.status, None);
+}
+
+#[tokio::test]
+async fn spawns_into_a_worktree_and_removes_it() {
+    let fixture = fixture("spawn");
+    let mut daemon = fixture.open();
+
+    let node = daemon
+        .spawn(spawn_request("work-force", "layout-42"))
+        .await
+        .unwrap();
+    assert_eq!(node.origin, Origin::Spawned);
+    assert_eq!(node.status, Some(VibeStatus::Running));
+    let worktree = node.worktree.clone().unwrap();
+    assert_eq!(worktree.branch, "agent/layout-42");
+    assert_eq!(
+        worktree.path,
+        fixture.root().join("web/.worktrees/layout-42")
+    );
+    assert!(worktree.path.join(".git").is_file());
+
+    // The worktree uses relative paths and is excluded, not ignored.
+    let git_file = std::fs::read_to_string(worktree.path.join(".git")).unwrap();
+    assert!(!git_file.contains(&fixture.root().to_string_lossy().to_string()));
+    let exclude = std::fs::read_to_string(fixture.root().join("web/.git/info/exclude")).unwrap();
+    assert!(exclude.lines().any(|line| line == "/.worktrees/"));
+    assert!(!fixture.root().join("web/.gitignore").exists());
+
+    // Duplicate names and the reserved companion name are refused.
+    assert!(
+        daemon
+            .spawn(spawn_request("work-force", "layout-42"))
+            .await
+            .is_err()
+    );
+    assert!(
+        daemon
+            .spawn(spawn_request("work-force", "shell"))
+            .await
+            .is_err()
+    );
+
+    let note = daemon
+        .remove(&path("work-force/layout-42"), false)
+        .await
+        .unwrap();
+    assert!(
+        note.contains("deleted merged branch agent/layout-42"),
+        "{note}"
+    );
+    assert!(!worktree.path.exists());
+    assert!(
+        daemon
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .all(|node| node.path != path("work-force/layout-42"))
+    );
+}
+
+#[tokio::test]
+async fn refuses_to_remove_unsaved_work_without_force() {
+    let fixture = fixture("dirty");
+    let mut daemon = fixture.open();
+    let node = daemon
+        .spawn(spawn_request("work-force", "wip"))
+        .await
+        .unwrap();
+    let worktree = node.worktree.unwrap().path;
+    git(&worktree, &["commit", "-q", "--allow-empty", "-m", "wip"]);
+    std::fs::write(worktree.join("notes.txt"), "draft").unwrap();
+
+    let error = daemon
+        .remove(&path("work-force/wip"), false)
+        .await
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("1 uncommitted change(s)"), "{message}");
+    assert!(
+        message.contains("1 commit(s) neither pushed nor merged"),
+        "{message}"
+    );
+    assert!(worktree.exists());
+
+    let note = daemon.remove(&path("work-force/wip"), true).await.unwrap();
+    assert!(note.contains("kept branch agent/wip"), "{note}");
+    assert!(!worktree.exists());
+}
+
+#[tokio::test]
+async fn reports_exit_codes_and_holds_stopped_vibes() {
+    let fixture = fixture("exit");
+    let mut daemon = fixture.open();
+    daemon.start(&path("failing")).await.unwrap();
+    settle().await;
+    assert_eq!(
+        find(&daemon, "failing").await.status,
+        Some(VibeStatus::Exited { code: Some(7) })
+    );
+
+    daemon.stop(&path("failing")).await.unwrap();
+    assert_eq!(
+        find(&daemon, "failing").await.status,
+        Some(VibeStatus::Dormant)
+    );
+    assert!(
+        daemon.start(&path("work-force")).await.is_err(),
+        "groups have nothing to run"
+    );
+}
+
+#[tokio::test]
+async fn spawns_without_worktree_and_lists_last_pane() {
+    let fixture = fixture("noworktree");
+    let mut daemon = fixture.open();
+    let node = daemon
+        .spawn(spawn_request("watchers", "once"))
+        .await
+        .unwrap();
+    assert!(node.worktree.is_none());
+    assert_eq!(node.directory.unwrap(), fixture.root());
+    settle().await;
+    // The only pane on the server is listed last; it must not be dropped.
+    assert_eq!(
+        find(&daemon, "watchers/once").await.status,
+        Some(VibeStatus::Exited { code: Some(0) })
+    );
+}
+
+#[tokio::test]
+async fn recovers_sessions_and_spawned_vibes_after_restart() {
+    let fixture = fixture("recover");
+    {
+        let mut daemon = fixture.open();
+        daemon
+            .spawn(spawn_request("work-force", "task"))
+            .await
+            .unwrap();
+        daemon.start(&path("console")).await.unwrap();
+    }
+    let daemon = fixture.open();
+    let task = find(&daemon, "work-force/task").await;
+    assert_eq!(task.origin, Origin::Spawned);
+    assert_eq!(task.status, Some(VibeStatus::Running));
+    assert_eq!(
+        find(&daemon, "console").await.status,
+        Some(VibeStatus::Running)
+    );
+    assert!(daemon.orphans().await.unwrap().is_empty());
+
+    // Sessions carry the full vibe id and pane roles.
+    let panes = Tmux::new(fixture.locations.tmux_socket.clone())
+        .panes()
+        .await
+        .unwrap();
+    assert!(
+        panes
+            .iter()
+            .any(|pane| pane.vibe_id == "testhost/test/work-force/task" && pane.role == "main")
+    );
+}
